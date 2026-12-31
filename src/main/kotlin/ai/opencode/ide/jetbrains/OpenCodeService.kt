@@ -5,6 +5,7 @@ import ai.opencode.ide.jetbrains.api.OpenCodeApiClient
 import ai.opencode.ide.jetbrains.api.SseEventListener
 import ai.opencode.ide.jetbrains.api.models.*
 import ai.opencode.ide.jetbrains.diff.DiffViewerService
+import ai.opencode.ide.jetbrains.ketraterm.KetraTermBridge
 import ai.opencode.ide.jetbrains.session.SessionManager
 import ai.opencode.ide.jetbrains.session.TurnSnapshot
 import ai.opencode.ide.jetbrains.terminal.OpenCodeTerminalFileEditor
@@ -192,6 +193,7 @@ class OpenCodeService(private val project: Project) : Disposable {
     }
 
     fun hasTerminalUI(): Boolean {
+        if (KetraTermBridge.hasSession(this)) return true
         val tf = terminalVirtualFile
         if (tf != null && FileEditorManager.getInstance(project).openFiles.contains(tf)) return true
         val wf = webVirtualFile
@@ -242,6 +244,7 @@ class OpenCodeService(private val project: Project) : Disposable {
     }
 
     fun pasteToTerminal(text: String): Boolean {
+        if (KetraTermBridge.paste(this, text)) return true
         if (text.isBlank()) return false
         val protocol = apiClient?.cachedProtocolOrNull() ?: lastServerProtocol
         if (protocol == ApiProtocol.V2) {
@@ -943,6 +946,7 @@ class OpenCodeService(private val project: Project) : Disposable {
     }
 
     override fun dispose() {
+        KetraTermBridge.detach(this)
         val basePath = project.basePath
         val released = OpenCodeTerminalFileEditorProvider.forgetProject(project)
         // Only dispose a project-local test speaker; the shared application speech service stays
@@ -954,6 +958,7 @@ class OpenCodeService(private val project: Project) : Disposable {
     }
 
     private fun disconnectAndReset(killProcess: Boolean = true) {
+        KetraTermBridge.close(this)
         connectionManagerTask?.cancel(true); sseListener?.disconnect(); isConnected.set(false); isConnecting.set(false)
         turnMessageIds.clear(); turnPendingPayloads.clear(); turnSnapshots.clear(); turnIdleWaiting.clear(); turnBarrierTasks.values.forEach { it.cancel(false) }; turnBarrierTasks.clear()
         pendingCompletionTasks.values.forEach { it.cancel(false) }; pendingCompletionTasks.clear()
@@ -972,6 +977,7 @@ class OpenCodeService(private val project: Project) : Disposable {
     }
 
     private fun terminateProcess() {
+        KetraTermBridge.close(this)
         try {
             val process = terminalEditor?.terminalWidget?.processTtyConnector?.process
             if (process?.isAlive == true) {
@@ -1185,6 +1191,13 @@ class OpenCodeService(private val project: Project) : Disposable {
         protocol: ApiProtocol = ApiProtocol.V1,
         launch: TerminalLaunch = TerminalLaunch.LEGACY
     ) {
+        // Match the previous bytecode-injected KetraTerm path: use the KetraTerm tab when
+        // available, otherwise fall through to the built-in terminal widget.
+        if (lastMode == ConnectionMode.TERMINAL && KetraTermBridge.shouldUseKetraTerm(project)) {
+            val kbin = command ?: getOpenCodeBinary()
+            val kcmd = buildOpenCodeCommand(kbin, h, p, pwd, cont, launch)
+            if (KetraTermBridge.open(this, project, p, kcmd, customBasePath)) return
+        }
         val t = "$OPEN_CODE_TAB_PREFIX($p)"
         val wd = customBasePath ?: project.basePath
         val w = TerminalView.getInstance(project).createLocalShellWidget(wd, t)
@@ -1404,6 +1417,7 @@ class OpenCodeService(private val project: Project) : Disposable {
         else createLocalTerminal(h, p, pwd, null, proto)
     }
     private fun focusTerminalUI() {
+        if (KetraTermBridge.focus(this)) return
         val file = terminalVirtualFile ?: webVirtualFile ?: return
         FileEditorManager.getInstance(project).openFile(file, true)
         OpenCodeWindowLayout.maximizeEditor(project)
@@ -1417,6 +1431,7 @@ class OpenCodeService(private val project: Project) : Disposable {
         } 
     }
     private fun ensureTerminalUi() { 
+        if (KetraTermBridge.focus(this)) return
         val f = terminalVirtualFile
         if (f != null && OpenCodeTerminalFileEditorProvider.hasWidget(f)) {
             focusTerminalUI()
