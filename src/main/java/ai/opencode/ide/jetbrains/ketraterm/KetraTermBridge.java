@@ -54,6 +54,10 @@ public final class KetraTermBridge {
     private static final String SHELL_ENV_CLASS = "io.github.ketraterm.workspace.TerminalShellEnvironment";
     private static final String STARTUP_COMMAND_CLASS = "io.github.ketraterm.session.TerminalStartupCommand";
     private static final String VERSION_ERROR = "KetraTerm 0.4+ (Kitty graphics) is required";
+    private static final String OPENCODE_TOOL_WINDOW_ID = "OpenCode";
+    /** Weights above this are stretch leftovers from a maximized session, not user-chosen sizes. */
+    private static final float MAX_SANE_WEIGHT = 0.7f;
+    private static final float FALLBACK_KETRA_TERM_WEIGHT = 0.33f;
 
     private static final Map<OpenCodeService, Session> SESSIONS = new ConcurrentHashMap<>();
     private static final Map<Project, MessageBusConnection> LAYOUT_CONNECTIONS = new ConcurrentHashMap<>();
@@ -76,6 +80,10 @@ public final class KetraTermBridge {
     private static Integer savedSplitterMinSize;
     private static volatile boolean splitterMinOverridden = false;
     private static volatile boolean restoringLayout = false;
+    private static volatile boolean maximizingLayout = false;
+    private static volatile boolean fullscreenSession = false;
+    private static final Map<Project, javax.swing.Timer> REMAXIMIZE_TIMERS = new ConcurrentHashMap<>();
+    private static final Map<ToolWindow, Float> SAVED_WEIGHTS = new ConcurrentHashMap<>();
 
     private KetraTermBridge() {}
 
@@ -452,11 +460,13 @@ public final class KetraTermBridge {
                     connection.subscribe(ProjectCloseListener.TOPIC, new ProjectCloseListener() {
                         @Override
                         public void projectClosingBeforeSave(Project project) {
+                            fullscreenSession = false;
                             restoreKetraTermLayout(project);
                         }
 
                         @Override
                         public void projectClosing(Project project) {
+                            fullscreenSession = false;
                             restoreKetraTermLayout(project);
                         }
                     });
@@ -479,24 +489,117 @@ public final class KetraTermBridge {
      * is shown and whenever KetraTerm itself is no longer visible.
      */
     private static void handleLayoutStateChanged(Project project, ToolWindow changedWindow, ToolWindowManagerEventType changeType) {
-        if (restoringLayout || project == null || project.isDisposed()) return;
+        if (restoringLayout || maximizingLayout || project == null || project.isDisposed()) return;
         try {
             ToolWindow kt = ToolWindowManager.getInstance(project).getToolWindow(TOOL_WINDOW_ID);
             if (kt == null) {
-                if (splitterMinOverridden) restoreKetraTermLayout(project);
+                if (splitterMinOverridden || fullscreenSession) {
+                    fullscreenSession = false;
+                    restoreKetraTermLayout(project);
+                }
                 return;
             }
             ToolWindowManagerEx manager = ToolWindowManagerEx.Companion.getInstanceEx(project);
             boolean ketraTermMaximized = manager.isMaximized(kt);
-            if (!splitterMinOverridden && !ketraTermMaximized) return;
             boolean ketraTermVisible = kt.isVisible();
-            boolean changedIsKetraTerm = changedWindow != null && TOOL_WINDOW_ID.equals(changedWindow.getId());
+            String changedId = changedWindow == null ? null : changedWindow.getId();
+            boolean changedIsKetraTerm = TOOL_WINDOW_ID.equals(changedId);
+            if (changedIsKetraTerm && !ketraTermVisible) {
+                // The user closed KetraTerm itself; stop treating the session as fullscreen.
+                fullscreenSession = false;
+            }
+            boolean inFullscreenSession = fullscreenSession || splitterMinOverridden || ketraTermMaximized;
+            // The OpenCode tool window is a headless trigger (it hides itself and focuses KetraTerm),
+            // so it must not kick KetraTerm out of fullscreen.
             boolean anotherWindowOpened = changedWindow != null && !changedIsKetraTerm
+                    && !OPENCODE_TOOL_WINDOW_ID.equals(changedId)
                     && (changeType == ToolWindowManagerEventType.ActivateToolWindow
                             || changeType == ToolWindowManagerEventType.ShowToolWindow);
-            if (anotherWindowOpened || !ketraTermVisible) {
+            boolean otherWindowHidden = changedWindow != null && !changedIsKetraTerm
+                    && changeType == ToolWindowManagerEventType.HideToolWindow;
+            if (anotherWindowOpened && inFullscreenSession) {
+                restoreKetraTermLayout(project);
+            } else if (changedIsKetraTerm && ketraTermVisible && fullscreenSession && !ketraTermMaximized) {
+                // KetraTerm was brought back manually while a fullscreen session is still active.
+                remaximizeKetraTerm(project);
+            } else if (otherWindowHidden && inFullscreenSession) {
+                restoreKetraTermWeight(kt);
+                if (!ketraTermMaximized) {
+                    remaximizeKetraTerm(project);
+                }
+            } else if (inFullscreenSession && !ketraTermVisible) {
+                fullscreenSession = false;
                 restoreKetraTermLayout(project);
             }
+        } catch (Throwable ignored) {
+            // Best effort.
+        }
+    }
+
+    /**
+     * Returns to the KetraTerm fullscreen layout after the tool window that replaced it is closed,
+     * as long as no other tool window is visible.
+     */
+    private static void remaximizeKetraTerm(final Project project) {
+        if (project == null || project.isDisposed() || maximizingLayout || restoringLayout) return;
+        try {
+            javax.swing.Timer timer = REMAXIMIZE_TIMERS.computeIfAbsent(project, k -> {
+                javax.swing.Timer t = new javax.swing.Timer(150, event -> {
+                    try {
+                        if (project.isDisposed() || maximizingLayout || restoringLayout) return;
+                        ToolWindow kt = ToolWindowManager.getInstance(project).getToolWindow(TOOL_WINDOW_ID);
+                        if (kt == null || !fullscreenSession) return;
+                        ToolWindowManagerEx manager = ToolWindowManagerEx.Companion.getInstanceEx(project);
+                        if (manager.isMaximized(kt)) return;
+                        for (ToolWindow other : manager.getToolWindows()) {
+                            String id = other == null ? null : other.getId();
+                            if (id == null || TOOL_WINDOW_ID.equals(id) || OPENCODE_TOOL_WINDOW_ID.equals(id)) continue;
+                            if (other.isVisible()) return;
+                        }
+                        ContentManager contentManager = kt.getContentManager();
+                        Content content = contentManager != null ? contentManager.getSelectedContent() : null;
+                        if (content == null) return;
+                        maximizeKetraTerm(project, kt, content);
+                    } catch (Throwable ignored) {
+                        // Best effort.
+                    }
+                });
+                t.setRepeats(false);
+                return t;
+            });
+            timer.restart();
+        } catch (Throwable ignored) {
+            // Best effort.
+        }
+    }
+
+    /** Remembers the pre-maximize weight so leaving fullscreen restores the editor proportion. */
+    private static void rememberKetraTermWeight(ToolWindow ketraTerm) {
+        if (ketraTerm == null) return;
+        try {
+            Object info = ketraTerm.getClass().getMethod("getWindowInfo").invoke(ketraTerm);
+            Object raw = info.getClass().getMethod("getWeight").invoke(info);
+            if (raw instanceof Float) {
+                float weight = (Float) raw;
+                if (weight > 0.05f && weight <= MAX_SANE_WEIGHT) {
+                    SAVED_WEIGHTS.put(ketraTerm, weight);
+                } else if (!SAVED_WEIGHTS.containsKey(ketraTerm)) {
+                    // Already-polluted weight (stretch leftover): fall back to a sane docked size.
+                    SAVED_WEIGHTS.put(ketraTerm, FALLBACK_KETRA_TERM_WEIGHT);
+                }
+            }
+        } catch (Throwable ignored) {
+            // Best effort.
+        }
+    }
+
+    private static void restoreKetraTermWeight(ToolWindow ketraTerm) {
+        if (ketraTerm == null) return;
+        Float saved = SAVED_WEIGHTS.get(ketraTerm);
+        if (saved == null) return;
+        try {
+            Object info = ketraTerm.getClass().getMethod("getWindowInfo").invoke(ketraTerm);
+            info.getClass().getMethod("setWeight", float.class).invoke(info, saved);
         } catch (Throwable ignored) {
             // Best effort.
         }
@@ -715,6 +818,7 @@ public final class KetraTermBridge {
                         showKetraTermHeader(kt);
                         restoreIslandPadding(kt);
                         restoreTerminalScrollbars(kt);
+                        restoreKetraTermWeight(kt);
                         if (kt.isVisible()) kt.hide();
                     }
                     restoreSplitterMinSize(project);
@@ -1007,7 +1111,9 @@ public final class KetraTermBridge {
     }
 
     private static void maximizeKetraTerm(Project project, ToolWindow ketraTerm, Content content) {
+        maximizingLayout = true;
         try {
+            rememberKetraTermWeight(ketraTerm);
             ketraTerm.show();
             ContentManager contentManager = ketraTerm.getContentManager();
             if (contentManager.getIndexOfContent(content) >= 0) {
@@ -1037,11 +1143,14 @@ public final class KetraTermBridge {
                 removeIslandPadding(ketraTerm);
                 hideTerminalScrollbars(ketraTerm);
                 installFrameResizeListener(project, ketraTerm);
+                fullscreenSession = true;
             } catch (Exception e) {
                 LOG.debug("[OpenCode] Could not maximize KetraTerm: " + e.getMessage());
             }
         } catch (Exception e) {
             LOG.warn("[OpenCode] Could not adjust KetraTerm layout: " + e.getMessage());
+        } finally {
+            maximizingLayout = false;
         }
     }
 
