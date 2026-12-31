@@ -563,6 +563,10 @@ public final class KetraTermBridge {
                 stretchMaximizedWindow(project, ketraTerm);
             } else {
                 manager.setMaximized(ketraTerm, false);
+                // The pane-level "pre-maximize" proportion can itself be a stretch leftover when
+                // KetraTerm was maximized while already stretched; re-apply the remembered weight
+                // so the opened tool window gets its normal size instead of a sliver.
+                resizeKetraTermToWeight(ketraTerm, manager);
                 validateToolWindowPanes(project);
             }
         } catch (Throwable ignored) {
@@ -624,6 +628,45 @@ public final class KetraTermBridge {
                     // Already-polluted weight (stretch leftover): fall back to a sane docked size.
                     SAVED_WEIGHTS.put(ketraTerm, FALLBACK_KETRA_TERM_WEIGHT);
                 }
+            }
+        } catch (Throwable ignored) {
+            // Best effort.
+        }
+    }
+
+    /**
+     * Sizes KetraTerm back to its remembered weight fraction of the frame after a soft un-maximize,
+     * because ToolWindowPane.setMaximized(false) can only restore the (possibly stale) stretched size.
+     */
+    private static void resizeKetraTermToWeight(ToolWindow ketraTerm, ToolWindowManagerEx manager) {
+        if (ketraTerm == null || manager == null) return;
+        try {
+            restoreKetraTermWeight(ketraTerm);
+            Object info = ketraTerm.getClass().getMethod("getWindowInfo").invoke(ketraTerm);
+            Object raw = info.getClass().getMethod("getWeight").invoke(info);
+            if (!(raw instanceof Float)) return;
+            float weight = (Float) raw;
+            Component component = ketraTerm.getComponent();
+            if (component == null) return;
+            java.awt.Window window = javax.swing.SwingUtilities.getWindowAncestor(component);
+            if (!(window instanceof javax.swing.RootPaneContainer)) return;
+            java.awt.Container rootPane = ((javax.swing.RootPaneContainer) window).getRootPane();
+            int total = rootPane != null ? rootPane.getHeight() : 0;
+            int current = component.getHeight();
+            if (total <= 0 || current <= 0) return;
+            int target = Math.round(total * weight);
+            int delta = target - current;
+            if (delta == 0) return;
+            Method stretch = null;
+            for (Method method : manager.getClass().getMethods()) {
+                if ("stretchHeight$intellij_platform_ide_impl".equals(method.getName()) && method.getParameterCount() == 2) {
+                    stretch = method;
+                    break;
+                }
+            }
+            if (stretch != null) {
+                stretch.invoke(manager, ketraTerm, delta);
+                LOG.info("[OpenCode] KetraTerm resized by " + delta + " to weight " + weight);
             }
         } catch (Throwable ignored) {
             // Best effort.
