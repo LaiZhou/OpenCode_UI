@@ -40,7 +40,17 @@ class OpenCodeTerminalFileEditor(
         logger.debug("Created OpenCode terminal editor for: ${virtualFile.name} (widget=${if(terminalWidget!=null) "present" else "null"})")
     }
 
-    override fun getComponent(): JComponent = embeddedComponent ?: terminalWidget?.component ?: placeholderComponent
+    private val embeddedWrapper: JComponent? by lazy {
+        embeddedComponent?.let { content ->
+            javax.swing.JPanel(java.awt.BorderLayout()).apply {
+                isOpaque = true
+                background = content.background ?: java.awt.Color(0x10, 0x10, 0x10)
+                add(content, java.awt.BorderLayout.CENTER)
+            }
+        }
+    }
+
+    override fun getComponent(): JComponent = embeddedWrapper ?: terminalWidget?.component ?: placeholderComponent
 
     override fun getPreferredFocusedComponent(): JComponent? = embeddedFocus ?: terminalWidget?.preferredFocusableComponent
 

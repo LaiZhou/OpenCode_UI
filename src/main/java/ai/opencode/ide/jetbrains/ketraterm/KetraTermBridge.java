@@ -290,15 +290,15 @@ public final class KetraTermBridge {
             ApplicationManager.getApplication().invokeLater(() -> {
                 if (project.isDisposed()) return;
                 try {
+                    // Hide the other tool windows first so the terminal tab opens at its final
+                    // size instead of resizing (and re-rendering) right after becoming visible.
+                    hideOtherToolWindows(project);
                     FileEditorManager.getInstance(project).openFile(editorFile, true);
                     try {
                         FileEditorManagerEx.getInstanceEx(project).getCurrentWindow().setFilePinned(editorFile, true);
                     } catch (Throwable ignored) {
                         // Pinning is best effort.
                     }
-                    // Same fullscreen treatment as the pre-KetraTerm embedded terminal:
-                    // hide every open tool window so the editor (with the TUI) fills the frame.
-                    OpenCodeWindowLayout.INSTANCE.maximizeEditor(project);
                 } catch (Throwable t) {
                     LOG.warn("[OpenCode] Could not show KetraTerm editor tab", t);
                 }
@@ -324,8 +324,8 @@ public final class KetraTermBridge {
             // Re-registering cancels any pending post-close disposal of the hosting editor tab.
             OpenCodeTerminalFileEditorProvider.Companion.registerEmbeddedComponent(session.editorFile,
                     session.paneComponent, session.paneComponent, session.project);
+            hideOtherToolWindows(session.project);
             FileEditorManager.getInstance(session.project).openFile(session.editorFile, true);
-            OpenCodeWindowLayout.INSTANCE.maximizeEditor(session.project);
             return true;
         } catch (Throwable t) {
             LOG.warn("[OpenCode] Failed to focus KetraTerm", t);
@@ -403,6 +403,26 @@ public final class KetraTermBridge {
             // Best effort.
         }
         setKetraTermStripeButtonVisible(session.project, true);
+    }
+
+    /** Same fullscreen treatment as the pre-KetraTerm embedded terminal: hide open tool windows. */
+    private static void hideOtherToolWindows(Project project) {
+        if (project == null || project.isDisposed()) return;
+        try {
+            com.intellij.openapi.wm.ex.ToolWindowManagerEx manager =
+                    com.intellij.openapi.wm.ex.ToolWindowManagerEx.Companion.getInstanceEx(project);
+            for (ToolWindow other : manager.getToolWindows()) {
+                String id = other.getId();
+                if (id == null || TOOL_WINDOW_ID.equals(id) || !other.isVisible()) continue;
+                try {
+                    other.hide();
+                } catch (Exception e) {
+                    LOG.debug("[OpenCode] Could not hide tool window " + id + ": " + e.getMessage());
+                }
+            }
+        } catch (Throwable t) {
+            LOG.debug("[OpenCode] Could not hide tool windows: " + t.getMessage());
+        }
     }
 
     /**
