@@ -277,6 +277,7 @@ public final class KetraTermBridge {
             SESSIONS.put(service, session);
             manager.addContentManagerListener(listener);
             manager.setSelectedContent(content);
+            setKetraTermStripeButtonVisible(project, false);
 
             // Keep the KetraTerm tool window itself out of the UI: the pane now lives in the editor.
             content.setComponent(new JLabel("OpenCode terminal is open in the editor tab.", SwingConstants.CENTER));
@@ -383,6 +384,7 @@ public final class KetraTermBridge {
         } catch (Exception e) {
             LOG.warn("[OpenCode] Could not close KetraTerm tab", e);
         }
+        setKetraTermStripeButtonVisible(session.project, true);
     }
 
     /** Project closing: leave the KetraTerm tab intact, but stop callbacks into the disposed OpenCode service. */
@@ -399,6 +401,36 @@ public final class KetraTermBridge {
             OpenCodeTerminalFileEditorProvider.Companion.unregisterEmbeddedComponent(session.editorFile);
         } catch (Exception ignored) {
             // Best effort.
+        }
+        setKetraTermStripeButtonVisible(session.project, true);
+    }
+
+    /**
+     * The KetraTerm tool window is only a session holder; hide its stripe button so it never
+     * appears in the tool-window bars (the terminal lives in the editor tab instead).
+     */
+    private static void setKetraTermStripeButtonVisible(Project project, boolean visible) {
+        if (project == null || project.isDisposed()) return;
+        try {
+            ToolWindow tw = ToolWindowManager.getInstance(project).getToolWindow(TOOL_WINDOW_ID);
+            if (tw == null) return;
+            Object info = tw.getClass().getMethod("getWindowInfo").invoke(tw);
+            info.getClass().getMethod("setShowStripeButton", boolean.class).invoke(info, visible);
+            Object manager = com.intellij.openapi.wm.ex.ToolWindowManagerEx.Companion.getInstanceEx(project);
+            Method revalidate = null;
+            for (Method method : manager.getClass().getMethods()) {
+                if ("revalidateStripeButtons$intellij_platform_ide_impl".equals(method.getName())
+                        && method.getParameterCount() == 0) {
+                    revalidate = method;
+                    break;
+                }
+            }
+            if (revalidate != null) {
+                revalidate.setAccessible(true);
+                revalidate.invoke(manager);
+            }
+        } catch (Throwable t) {
+            LOG.debug("[OpenCode] Could not update KetraTerm stripe button: " + t.getMessage());
         }
     }
 
