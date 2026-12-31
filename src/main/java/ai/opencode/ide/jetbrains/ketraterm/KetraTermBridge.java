@@ -10,6 +10,7 @@ import com.intellij.openapi.project.Project;
 import com.intellij.openapi.project.ProjectCloseListener;
 import com.intellij.openapi.ui.Messages;
 import com.intellij.openapi.wm.ToolWindow;
+import com.intellij.openapi.wm.ToolWindowAnchor;
 import com.intellij.openapi.wm.ToolWindowManager;
 import com.intellij.openapi.wm.ex.ToolWindowManagerEx;
 import com.intellij.openapi.wm.ex.ToolWindowManagerListener;
@@ -518,7 +519,7 @@ public final class KetraTermBridge {
             boolean otherWindowHidden = changedWindow != null && !changedIsKetraTerm
                     && changeType == ToolWindowManagerEventType.HideToolWindow;
             if (anotherWindowOpened && inFullscreenSession) {
-                restoreKetraTermLayout(project);
+                accommodateOpenedWindow(project, changedWindow, kt, manager);
             } else if (changedIsKetraTerm && ketraTermVisible && fullscreenSession && !ketraTermMaximized) {
                 // KetraTerm was brought back manually while a fullscreen session is still active.
                 remaximizeKetraTerm(project);
@@ -526,10 +527,43 @@ public final class KetraTermBridge {
                 restoreKetraTermWeight(kt);
                 if (!ketraTermMaximized) {
                     remaximizeKetraTerm(project);
+                } else {
+                    // A window that shared KetraTerm's stripe was closed: re-fill the stripe.
+                    stretchMaximizedWindow(project, kt);
                 }
             } else if (inFullscreenSession && !ketraTermVisible) {
                 fullscreenSession = false;
                 restoreKetraTermLayout(project);
+            }
+        } catch (Throwable ignored) {
+            // Best effort.
+        }
+    }
+
+    /**
+     * Makes room for a tool window opened while KetraTerm is fullscreen without hiding KetraTerm:
+     * LEFT/RIGHT windows live in the editor-area splitter, so KetraTerm is softly un-maximized
+     * (it stays visible at the bottom); TOP/BOTTOM windows share KetraTerm's stripe, which is
+     * re-stretched to full height so the new window simply squeezes in next to KetraTerm.
+     */
+    private static void accommodateOpenedWindow(Project project, ToolWindow opened, ToolWindow ketraTerm, ToolWindowManagerEx manager) {
+        if (opened == null || ketraTerm == null || manager == null) return;
+        try {
+            Object type = null;
+            try {
+                type = opened.getClass().getMethod("getType").invoke(opened);
+            } catch (Throwable ignored) {
+                // Type API may be internal; treat as docked.
+            }
+            if (type != null && !String.valueOf(type).contains("DOCKED")) return;
+            if (!manager.isMaximized(ketraTerm)) return;
+            ToolWindowAnchor anchor = opened.getAnchor();
+            boolean sharesKetraTermStripe = anchor == ToolWindowAnchor.TOP || anchor == ToolWindowAnchor.BOTTOM;
+            if (sharesKetraTermStripe) {
+                stretchMaximizedWindow(project, ketraTerm);
+            } else {
+                manager.setMaximized(ketraTerm, false);
+                validateToolWindowPanes(project);
             }
         } catch (Throwable ignored) {
             // Best effort.
@@ -550,7 +584,10 @@ public final class KetraTermBridge {
                         ToolWindow kt = ToolWindowManager.getInstance(project).getToolWindow(TOOL_WINDOW_ID);
                         if (kt == null || !fullscreenSession) return;
                         ToolWindowManagerEx manager = ToolWindowManagerEx.Companion.getInstanceEx(project);
-                        if (manager.isMaximized(kt)) return;
+                        if (manager.isMaximized(kt)) {
+                            stretchMaximizedWindow(project, kt);
+                            return;
+                        }
                         for (ToolWindow other : manager.getToolWindows()) {
                             String id = other == null ? null : other.getId();
                             if (id == null || TOOL_WINDOW_ID.equals(id) || OPENCODE_TOOL_WINDOW_ID.equals(id)) continue;
@@ -1121,16 +1158,6 @@ public final class KetraTermBridge {
             }
             ketraTerm.activate(null);
             ToolWindowManagerEx manager = ToolWindowManagerEx.Companion.getInstanceEx(project);
-            for (ToolWindow other : manager.getToolWindows()) {
-                String id = other.getId();
-                if (id == null || TOOL_WINDOW_ID.equals(id) || !other.isVisible()) continue;
-                try {
-                    if (manager.isMaximized(other)) manager.setMaximized(other, false);
-                    other.hide();
-                } catch (Exception e) {
-                    LOG.debug("[OpenCode] Could not hide tool window " + id + ": " + e.getMessage());
-                }
-            }
             try {
                 overrideSplitterMinSize(project);
                 if (manager.isMaximized(ketraTerm)) {
@@ -1139,6 +1166,18 @@ public final class KetraTermBridge {
                     manager.setMaximized(ketraTerm, true);
                 }
                 LOG.info("[OpenCode] KetraTerm maximized=" + manager.isMaximized(ketraTerm));
+                // Hide the remaining tool windows only after KetraTerm already covers the editor
+                // area, so the transition does not flash an emptied editor.
+                for (ToolWindow other : manager.getToolWindows()) {
+                    String id = other.getId();
+                    if (id == null || TOOL_WINDOW_ID.equals(id) || !other.isVisible()) continue;
+                    try {
+                        if (manager.isMaximized(other)) manager.setMaximized(other, false);
+                        other.hide();
+                    } catch (Exception e) {
+                        LOG.debug("[OpenCode] Could not hide tool window " + id + ": " + e.getMessage());
+                    }
+                }
                 hideKetraTermHeader(ketraTerm);
                 removeIslandPadding(ketraTerm);
                 hideTerminalScrollbars(ketraTerm);
