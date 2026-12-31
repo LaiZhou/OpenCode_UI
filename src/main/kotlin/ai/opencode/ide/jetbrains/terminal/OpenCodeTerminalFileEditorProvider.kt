@@ -16,6 +16,7 @@ import com.intellij.util.concurrency.AppExecutorUtil
 import java.util.concurrent.ConcurrentHashMap
 import java.util.concurrent.ScheduledFuture
 import java.util.concurrent.TimeUnit
+import javax.swing.JComponent
 
 /**
  * Provider for OpenCode terminal file editors.
@@ -38,6 +39,30 @@ class OpenCodeTerminalFileEditorProvider : FileEditorProvider, DumbAware {
         
         // Track pending disposal tasks
         private val disposalTasks = ConcurrentHashMap<OpenCodeTerminalVirtualFile, ScheduledFuture<*>>()
+
+        // Embedded terminal components (e.g. a KetraTerm pane hosted inside the editor area).
+        private val embeddedComponents = ConcurrentHashMap<OpenCodeTerminalVirtualFile, JComponent>()
+        private val embeddedFocusComponents = ConcurrentHashMap<OpenCodeTerminalVirtualFile, JComponent>()
+        private val embeddedProjects = ConcurrentHashMap<OpenCodeTerminalVirtualFile, Project>()
+
+        fun registerEmbeddedComponent(
+            file: OpenCodeTerminalVirtualFile,
+            component: JComponent,
+            preferredFocus: JComponent?,
+            project: Project,
+        ) {
+            cancelDisposal(file)
+            embeddedComponents[file] = component
+            if (preferredFocus != null) embeddedFocusComponents[file] = preferredFocus else embeddedFocusComponents.remove(file)
+            embeddedProjects[file] = project
+        }
+
+        fun unregisterEmbeddedComponent(file: OpenCodeTerminalVirtualFile) {
+            embeddedComponents.remove(file)
+            embeddedFocusComponents.remove(file)
+            embeddedProjects.remove(file)
+            cancelDisposal(file)
+        }
         
         fun registerWidget(file: OpenCodeTerminalVirtualFile, widget: ShellTerminalWidget, project: Project) {
             logger.debug("Registering terminal widget for file: ${file.name}")
@@ -65,8 +90,8 @@ class OpenCodeTerminalFileEditorProvider : FileEditorProvider, DumbAware {
             // Cancel any existing task first
             cancelDisposal(file)
             
-            // Only schedule if we actually have a widget to dispose
-            if (!terminalWidgets.containsKey(file)) return
+            // Only schedule if we actually have a widget or embedded component to dispose
+            if (!terminalWidgets.containsKey(file) && !embeddedComponents.containsKey(file)) return
 
             logger.debug("Scheduling disposal check for ${file.name} in 60000ms")
             
@@ -111,9 +136,12 @@ class OpenCodeTerminalFileEditorProvider : FileEditorProvider, DumbAware {
         fun disposeWidget(file: OpenCodeTerminalVirtualFile, project: Project?) {
             // Remove from tasks map to keep it clean
             disposalTasks.remove(file)
-            
+
             val widget = terminalWidgets.remove(file)
             widgetProjects.remove(file)
+            val hadEmbedded = embeddedComponents.remove(file) != null
+            embeddedFocusComponents.remove(file)
+            embeddedProjects.remove(file)
             if (widget != null) {
                 logger.debug("Disposing terminal widget for file: ${file.name}")
                 try {
@@ -121,11 +149,11 @@ class OpenCodeTerminalFileEditorProvider : FileEditorProvider, DumbAware {
                 } catch (e: Exception) {
                     logger.warn("Error disposing terminal widget", e)
                 }
-                
-                // Notify service to clean up connection state if this was a timed disposal
-                if (project != null && !project.isDisposed) {
-                    project.service<OpenCodeService>().onTerminalDisposed()
-                }
+            }
+
+            // Notify service to clean up connection state if this was a timed disposal
+            if ((widget != null || hadEmbedded) && project != null && !project.isDisposed) {
+                project.service<OpenCodeService>().onTerminalDisposed()
             }
         }
         
@@ -135,11 +163,15 @@ class OpenCodeTerminalFileEditorProvider : FileEditorProvider, DumbAware {
          * disposing here reached terminals of other projects and killed their OpenCode process.
          */
         fun forgetProject(project: Project): Int {
-            val files = widgetProjects.entries.filter { it.value === project }.map { it.key }
+            val files = widgetProjects.entries.filter { it.value === project }.map { it.key } +
+                embeddedProjects.entries.filter { it.value === project }.map { it.key }
             files.forEach { file ->
                 disposalTasks.remove(file)?.cancel(false)
                 terminalWidgets.remove(file)
                 widgetProjects.remove(file)
+                embeddedComponents.remove(file)
+                embeddedFocusComponents.remove(file)
+                embeddedProjects.remove(file)
             }
             if (files.isNotEmpty()) logger.debug("Released ${files.size} terminal registration(s) for a closing project")
             return files.size
@@ -157,8 +189,14 @@ class OpenCodeTerminalFileEditorProvider : FileEditorProvider, DumbAware {
         // This handles the "Fast Move" scenario where createEditor is called before the task runs.
         cancelDisposal(file)
         
+        val embedded = embeddedComponents[file]
+        if (embedded != null) {
+            logger.debug("Creating embedded terminal editor for: ${file.name}")
+            return OpenCodeTerminalFileEditor(project, file, null, embedded, embeddedFocusComponents[file])
+        }
+
         val widget = terminalWidgets[file]
-        
+
         if (widget == null) {
             // This happens when IDE restores a session but our plugin hasn't re-initialized the terminal yet.
             // Or if the user closed the tab, waited >2s, and then re-opened it (new session needed).
