@@ -13,6 +13,7 @@ import com.intellij.openapi.wm.ToolWindow;
 import com.intellij.openapi.wm.ToolWindowManager;
 import com.intellij.openapi.wm.ex.ToolWindowManagerEx;
 import com.intellij.openapi.wm.ex.ToolWindowManagerListener;
+import com.intellij.openapi.wm.ex.ToolWindowManagerListener.ToolWindowManagerEventType;
 import com.intellij.ui.content.Content;
 import com.intellij.ui.content.ContentManager;
 import com.intellij.ui.content.ContentManagerEvent;
@@ -74,6 +75,7 @@ public final class KetraTermBridge {
     private static final Map<Project, javax.swing.Timer> RESIZE_TIMERS = new ConcurrentHashMap<>();
     private static Integer savedSplitterMinSize;
     private static volatile boolean splitterMinOverridden = false;
+    private static volatile boolean restoringLayout = false;
 
     private KetraTermBridge() {}
 
@@ -433,16 +435,18 @@ public final class KetraTermBridge {
                     MessageBusConnection connection = p.getMessageBus().connect();
                     connection.subscribe(ToolWindowManagerListener.TOPIC, new ToolWindowManagerListener() {
                         @Override
+                        public void stateChanged(ToolWindowManager manager, ToolWindow toolWindow, ToolWindowManagerEventType changeType) {
+                            handleLayoutStateChanged(p, toolWindow, changeType);
+                        }
+
+                        @Override
+                        public void stateChanged(ToolWindowManager manager, ToolWindowManagerEventType changeType) {
+                            handleLayoutStateChanged(p, null, changeType);
+                        }
+
+                        @Override
                         public void stateChanged(ToolWindowManager manager) {
-                            try {
-                                if (!splitterMinOverridden || p.isDisposed()) return;
-                                ToolWindow kt = ToolWindowManager.getInstance(p).getToolWindow(TOOL_WINDOW_ID);
-                                if (kt == null || !kt.isVisible()) {
-                                    restoreKetraTermLayout(p);
-                                }
-                            } catch (Throwable ignored) {
-                                // Best effort.
-                            }
+                            handleLayoutStateChanged(p, null, null);
                         }
                     });
                     connection.subscribe(ProjectCloseListener.TOPIC, new ProjectCloseListener() {
@@ -462,6 +466,37 @@ public final class KetraTermBridge {
                     return null;
                 }
             });
+        } catch (Throwable ignored) {
+            // Best effort.
+        }
+    }
+
+    /**
+     * Keeps KetraTerm's fullscreen layout from trapping the other tool windows: while KetraTerm is
+     * maximized the bottom tool window occupies the whole tool-window pane and collapses the
+     * editor/side area to zero height, so a tool window activated from a side stripe would be
+     * added at zero height and stay invisible. Leave the fullscreen layout before such a window
+     * is shown and whenever KetraTerm itself is no longer visible.
+     */
+    private static void handleLayoutStateChanged(Project project, ToolWindow changedWindow, ToolWindowManagerEventType changeType) {
+        if (restoringLayout || project == null || project.isDisposed()) return;
+        try {
+            ToolWindow kt = ToolWindowManager.getInstance(project).getToolWindow(TOOL_WINDOW_ID);
+            if (kt == null) {
+                if (splitterMinOverridden) restoreKetraTermLayout(project);
+                return;
+            }
+            ToolWindowManagerEx manager = ToolWindowManagerEx.Companion.getInstanceEx(project);
+            boolean ketraTermMaximized = manager.isMaximized(kt);
+            if (!splitterMinOverridden && !ketraTermMaximized) return;
+            boolean ketraTermVisible = kt.isVisible();
+            boolean changedIsKetraTerm = changedWindow != null && TOOL_WINDOW_ID.equals(changedWindow.getId());
+            boolean anotherWindowOpened = changedWindow != null && !changedIsKetraTerm
+                    && (changeType == ToolWindowManagerEventType.ActivateToolWindow
+                            || changeType == ToolWindowManagerEventType.ShowToolWindow);
+            if (anotherWindowOpened || !ketraTermVisible) {
+                restoreKetraTermLayout(project);
+            }
         } catch (Throwable ignored) {
             // Best effort.
         }
@@ -661,24 +696,79 @@ public final class KetraTermBridge {
     }
 
     private static void restoreKetraTermLayout(Project project) {
+        if (restoringLayout) return;
+        restoringLayout = true;
         try {
-            if (project != null && !project.isDisposed()) {
-                ToolWindow kt = ToolWindowManager.getInstance(project).getToolWindow(TOOL_WINDOW_ID);
-                ToolWindowManagerEx manager = ToolWindowManagerEx.Companion.getInstanceEx(project);
-                if (kt != null && manager.isMaximized(kt)) {
-                    manager.setMaximized(kt, false);
+            try {
+                if (project != null && !project.isDisposed()) {
+                    ToolWindow kt = ToolWindowManager.getInstance(project).getToolWindow(TOOL_WINDOW_ID);
+                    ToolWindowManagerEx manager = ToolWindowManagerEx.Companion.getInstanceEx(project);
+                    if (kt != null && manager.isMaximized(kt)) {
+                        manager.setMaximized(kt, false);
+                        if (manager.isMaximized(kt)) {
+                            // The decorator may already be detached when the window was hidden;
+                            // clear the stale pane maximized state so later shows lay out normally.
+                            clearPaneMaximizedProportion(manager);
+                        }
+                    }
+                    if (kt != null) {
+                        showKetraTermHeader(kt);
+                        restoreIslandPadding(kt);
+                        restoreTerminalScrollbars(kt);
+                        if (kt.isVisible()) kt.hide();
+                    }
+                    restoreSplitterMinSize(project);
+                    validateToolWindowPanes(project);
+                } else {
+                    restoreSplitterMinSize(project);
                 }
-                if (kt != null) {
-                    showKetraTermHeader(kt);
-                    restoreIslandPadding(kt);
-                    restoreTerminalScrollbars(kt);
-                    if (kt.isVisible()) kt.hide();
+            } catch (Throwable ignored) {
+                // Best effort.
+            }
+        } finally {
+            restoringLayout = false;
+        }
+    }
+
+    /** Fallback when ToolWindowPane.setMaximized cannot resolve a resizer for a detached window. */
+    private static void clearPaneMaximizedProportion(ToolWindowManagerEx manager) {
+        for (Object pane : toolWindowPanes(manager)) {
+            try {
+                Object paneState = field(pane, "state");
+                if (paneState != null) {
+                    for (Method method : paneState.getClass().getMethods()) {
+                        if ("setMaximizedProportion".equals(method.getName()) && method.getParameterCount() == 1) {
+                            method.invoke(paneState, (Object) null);
+                            break;
+                        }
+                    }
+                }
+                if (pane instanceof javax.swing.JComponent) {
+                    javax.swing.JComponent component = (javax.swing.JComponent) pane;
+                    component.revalidate();
+                    component.repaint();
+                }
+            } catch (Throwable ignored) {
+                // Best effort per pane.
+            }
+        }
+    }
+
+    private static void validateToolWindowPanes(Project project) {
+        if (project == null || project.isDisposed()) return;
+        try {
+            ToolWindowManagerEx manager = ToolWindowManagerEx.Companion.getInstanceEx(project);
+            for (Object pane : toolWindowPanes(manager)) {
+                if (pane instanceof javax.swing.JComponent) {
+                    javax.swing.JComponent component = (javax.swing.JComponent) pane;
+                    component.revalidate();
+                    component.validate();
+                    component.repaint();
                 }
             }
         } catch (Throwable ignored) {
             // Best effort.
         }
-        restoreSplitterMinSize(project);
     }
 
     /**
