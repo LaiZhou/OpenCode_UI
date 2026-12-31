@@ -12,6 +12,8 @@ import ai.opencode.ide.jetbrains.terminal.OpenCodeTerminalFileEditorProvider
 import ai.opencode.ide.jetbrains.terminal.OpenCodeTerminalLinkFilter
 import ai.opencode.ide.jetbrains.terminal.OpenCodeTerminalVirtualFile
 import ai.opencode.ide.jetbrains.ui.OpenCodeConnectDialog
+import ai.opencode.ide.jetbrains.util.CompletionSpeechService
+import ai.opencode.ide.jetbrains.util.CompletionSpeaker
 import ai.opencode.ide.jetbrains.util.OpenCodeWindowLayout
 import ai.opencode.ide.jetbrains.util.PathUtil
 import ai.opencode.ide.jetbrains.util.PortFinder
@@ -47,6 +49,7 @@ import java.util.concurrent.CopyOnWriteArrayList
 import java.util.concurrent.ScheduledFuture
 import java.util.concurrent.TimeUnit
 import java.util.concurrent.atomic.AtomicBoolean
+import java.util.concurrent.atomic.AtomicLong
 
 @Service(Service.Level.PROJECT)
 class OpenCodeService(private val project: Project) : Disposable {
@@ -70,6 +73,9 @@ class OpenCodeService(private val project: Project) : Disposable {
         private const val MAX_COMPLETION_CHECKS = 3600
         private const val MIN_ANNOUNCE_INTERVAL_MS = 8000L
         private const val COMPLETION_QUIET_MS = 3000L
+        private const val MAX_RESOLVED_TAIL_IDS = 64
+        private const val COMPLETION_NOTIFICATION_GROUP = "OpenCode Completion"
+        private const val COMPLETION_SPEECH_TEXT = "OpenCode Task Completed"
     }
 
     private var hostname: String = "127.0.0.1"
@@ -116,6 +122,12 @@ class OpenCodeService(private val project: Project) : Disposable {
     private val lastSettledMessageIds = java.util.concurrent.ConcurrentHashMap<String, String>()
     private val gatingMarkerLogged = java.util.concurrent.atomic.AtomicBoolean(false)
     private val lastActivityAt = java.util.concurrent.ConcurrentHashMap<String, Long>()
+    private val resolvedCompletionTailIds = java.util.concurrent.ConcurrentHashMap<String, MutableSet<String>>()
+    // Stable per-turn key for completion dedup. Incremented when a new turn starts (busy event)
+    // or a fresh assistant message id arrives so duplicate idle events for an already resolved
+    // turn map to the same key and are ignored immediately.
+    private val completionTurnSeqs = java.util.concurrent.ConcurrentHashMap<String, AtomicLong>()
+    private var completionSpeakerOverride: CompletionSpeaker? = null
 
     val sessionManager: SessionManager get() = _sessionManager ?: project.service()
     private val diffViewerService: DiffViewerService get() = _diffViewerService ?: project.service()
@@ -128,7 +140,33 @@ class OpenCodeService(private val project: Project) : Disposable {
         _sessionManager = sm
         _diffViewerService = dvs
         apiClient = client
+        completionSpeakerOverride?.dispose()
+        completionSpeakerOverride = CompletionSpeaker(enabled = false)
+        // The test framework reuses the light project and its service instance across test
+        // methods, so reset turn and completion state to keep tests isolated.
+        turnMessageIds.clear()
+        turnPendingPayloads.clear()
+        turnSnapshots.clear()
+        turnIdleWaiting.clear()
+        turnBarrierTasks.values.forEach { it.cancel(false) }
+        turnBarrierTasks.clear()
+        turnLastTriggerTimes.clear()
+        pendingCompletionTasks.values.forEach { it.cancel(false) }
+        pendingCompletionTasks.clear()
+        announcedCompletionKeys.clear()
+        completionEpoch.clear()
+        currentTurnMessageKeys.clear()
+        lastAnnouncementAt.clear()
+        lastSettledMessageIds.clear()
+        lastActivityAt.clear()
+        resolvedCompletionTailIds.clear()
+        completionTurnSeqs.clear()
+        gatingMarkerLogged.set(false)
     }
+
+    /** Test hook: true while a completion re-check task is scheduled for the session. */
+    internal fun hasPendingCompletionTask(sessionId: String): Boolean =
+        pendingCompletionTasks.containsKey(sessionId)
     
     internal var invokeLater: (Runnable) -> Unit = { 
         ApplicationManager.getApplication().invokeLater(it) 
@@ -377,6 +415,9 @@ class OpenCodeService(private val project: Project) : Disposable {
         turnIdleWaiting.remove(sessionId)
         turnBarrierTasks.remove(sessionId)?.cancel(false)
         turnLastTriggerTimes.remove(sessionId)
+        bumpCompletionTurn(sessionId)
+        currentTurnMessageKeys.remove(sessionId)
+        lastSettledMessageIds.remove(sessionId)
         
         if (oldSnapshot != null) {
             logger.info("[OpenCode] Turn state cleared (was Turn #${oldSnapshot.turnNumber})")
@@ -387,6 +428,12 @@ class OpenCodeService(private val project: Project) : Disposable {
 
     private fun recordTurnMessageId(sessionId: String, messageId: String) {
         lastActivityAt[sessionId] = System.currentTimeMillis()
+        val previous = currentTurnMessageKeys[sessionId]
+        // A fresh unresolved message id starts a new turn when the busy event was missed (or a
+        // later assistant step). Resolved ids belong to earlier turns and must not bump the key.
+        if (previous != messageId && !isTailResolved(sessionId, messageId)) {
+            bumpCompletionTurn(sessionId)
+        }
         currentTurnMessageKeys[sessionId] = messageId
         if (turnMessageIds.containsKey(sessionId)) return
         turnMessageIds[sessionId] = messageId
@@ -595,11 +642,28 @@ class OpenCodeService(private val project: Project) : Disposable {
     }
 
     private fun updateConnectionState(connected: Boolean) { if (isConnected.getAndSet(connected) != connected) connectionListeners.forEach { it(connected) } }
-    private fun scheduleCompletionAnnouncement(sessionId: String, snapshot: TurnSnapshot?, attempt: Int = 0) {
-        val key = currentTurnMessageKeys[sessionId] ?: snapshot?.let { "turn:${it.turnNumber}" } ?: return
+    private fun bumpCompletionTurn(sessionId: String) {
+        completionTurnSeqs.computeIfAbsent(sessionId) { AtomicLong(0) }.incrementAndGet()
+    }
+
+    /**
+     * Stable once-per-turn announcement key. It changes only when a new turn or fresh assistant
+     * message starts, so a duplicate idle event for an already resolved turn maps to the same
+     * key and returns immediately instead of spinning a re-check loop.
+     */
+    private fun completionKey(sessionId: String): String =
+        "turn:${completionTurnSeqs[sessionId]?.get() ?: 0L}"
+
+    private fun scheduleCompletionAnnouncement(
+        sessionId: String,
+        snapshot: TurnSnapshot?,
+        attempt: Int = 0,
+        delayOverrideMs: Long? = null
+    ) {
+        val key = completionKey(sessionId)
         if (announcedCompletionKeys[sessionId] == key) return
         val epoch = completionEpoch[sessionId] ?: 0L
-        val delayMs = if (attempt == 0) COMPLETION_SETTLE_MS else COMPLETION_RECHECK_MS
+        val delayMs = delayOverrideMs ?: if (attempt == 0) COMPLETION_SETTLE_MS else COMPLETION_RECHECK_MS
         pendingCompletionTasks.remove(sessionId)?.cancel(false)
         pendingCompletionTasks[sessionId] = AppExecutorUtil.getAppScheduledExecutorService().schedule({
             pendingCompletionTasks.remove(sessionId)
@@ -610,18 +674,20 @@ class OpenCodeService(private val project: Project) : Disposable {
             }
             if (announcedCompletionKeys[sessionId] == key) return@schedule
             if (gatingMarkerLogged.compareAndSet(false, true)) {
-                logger.info("[OpenCode] Completion gating v18 active (finishReason + dumb + tree + abort + tail-time)")
+                logger.info("[OpenCode] Completion gating v20 active (resolved tail + per-turn key + own voice)")
             }
             val tail = readSessionTail(sessionId)
             if (tail != null && tail.aborted) {
                 logger.info("[OpenCode] Completion suppressed: ${tail.messageId} was aborted (${tail.errorName})")
                 announcedCompletionKeys[sessionId] = key
+                markTailResolved(sessionId, tail.messageId)
                 lastSettledMessageIds.remove(sessionId)
                 return@schedule
             }
             if (isSubAgentSession(sessionId)) {
                 logger.info("[OpenCode] Completion suppressed: $sessionId is a sub-agent session")
                 announcedCompletionKeys[sessionId] = key
+                tail?.let { markTailResolved(sessionId, it.messageId) }
                 lastSettledMessageIds.remove(sessionId)
                 return@schedule
             }
@@ -641,15 +707,43 @@ class OpenCodeService(private val project: Project) : Disposable {
                 if (attempt < MAX_COMPLETION_CHECKS) scheduleCompletionAnnouncement(sessionId, snapshot, attempt + 1)
                 return@schedule
             }
-            val currentKey = currentTurnMessageKeys[sessionId] ?: snapshot?.let { "turn:${it.turnNumber}" }
+            val currentKey = completionKey(sessionId)
             if (currentKey != key) {
                 logger.info("[OpenCode] Completion superseded by a newer message for $sessionId ($key → $currentKey)")
                 return@schedule
             }
+            val now = System.currentTimeMillis()
+            val previousAnnouncementAt = lastAnnouncementAt[sessionId] ?: 0L
+            val sinceLastAnnouncement = now - previousAnnouncementAt
+            if (sinceLastAnnouncement < MIN_ANNOUNCE_INTERVAL_MS) {
+                logger.info("[OpenCode] Completion announcement throttled for $sessionId")
+                if (attempt < MAX_COMPLETION_CHECKS) {
+                    scheduleCompletionAnnouncement(
+                        sessionId,
+                        snapshot,
+                        attempt + 1,
+                        maxOf(COMPLETION_RECHECK_MS, MIN_ANNOUNCE_INTERVAL_MS - sinceLastAnnouncement)
+                    )
+                }
+                return@schedule
+            }
+            lastAnnouncementAt[sessionId] = now
             announcedCompletionKeys[sessionId] = key
+            tail?.let { markTailResolved(sessionId, it.messageId) }
             announceCompletion(sessionId, snapshot, tail?.completedAt)
         }, delayMs, TimeUnit.MILLISECONDS)
     }
+
+    private fun markTailResolved(sessionId: String, messageId: String) {
+        val ids = resolvedCompletionTailIds.computeIfAbsent(sessionId) {
+            java.util.concurrent.ConcurrentHashMap.newKeySet()
+        }
+        if (ids.size >= MAX_RESOLVED_TAIL_IDS) ids.clear()
+        ids.add(messageId)
+    }
+
+    private fun isTailResolved(sessionId: String, messageId: String): Boolean =
+        resolvedCompletionTailIds[sessionId]?.contains(messageId) == true
 
     private fun subtreeLastActivity(sessionId: String): Long {
         val own = lastActivityAt[sessionId] ?: 0L
@@ -707,6 +801,23 @@ class OpenCodeService(private val project: Project) : Disposable {
             return false
         }
         if (tail == null) return snapshot != null && isSessionTreeIdle(sessionId)
+        // A tail already resolved by an earlier turn (or suppressed as aborted/sub-agent) is stale:
+        // the server message list lags behind SSE, so never announce it a second time.
+        if (isTailResolved(sessionId, tail.messageId)) {
+            logger.info("[OpenCode] Completion deferred: tail ${tail.messageId} was already resolved (session $sessionId)")
+            lastSettledMessageIds.remove(sessionId)
+            return false
+        }
+        // When SSE already reported this turn's message, wait for the server tail to catch up.
+        // If the expected id was itself resolved already it belongs to an earlier turn (missed
+        // busy/clearTurnState or late SSE event), so the new tail is still a valid completion.
+        val expectedMessageId = currentTurnMessageKeys[sessionId]
+        if (expectedMessageId != null && expectedMessageId != tail.messageId &&
+            !isTailResolved(sessionId, expectedMessageId)) {
+            logger.info("[OpenCode] Completion deferred: tail ${tail.messageId} is not this turn's message $expectedMessageId (session $sessionId)")
+            lastSettledMessageIds.remove(sessionId)
+            return false
+        }
         if (!tail.completed || tail.runningTools > 0 || tail.finishReason == "tool-calls") {
             lastSettledMessageIds.remove(sessionId)
             logger.info("[OpenCode] Still running: ${tail.messageId} completed=${tail.completed} runningTools=${tail.runningTools} finishReason=${tail.finishReason} (session $sessionId)")
@@ -756,12 +867,6 @@ class OpenCodeService(private val project: Project) : Disposable {
 
     private fun announceCompletion(sessionId: String, snapshot: TurnSnapshot?, completedAt: Long?) {
         val now = System.currentTimeMillis()
-        val previous = lastAnnouncementAt[sessionId] ?: 0L
-        if (now - previous < MIN_ANNOUNCE_INTERVAL_MS) {
-            logger.info("[OpenCode] Completion announcement throttled for $sessionId")
-            return
-        }
-        lastAnnouncementAt[sessionId] = now
         val turnText = snapshot?.let { "Turn #${it.turnNumber} finished" } ?: "Session is now idle"
         val finishedAt = normalizeCompletionTime(completedAt, now)
         val delayText = finishedAt?.let { " after ${now - it}ms" } ?: ""
@@ -771,14 +876,33 @@ class OpenCodeService(private val project: Project) : Disposable {
             "OpenCode Task Completed",
             "$turnText. Checking for changes...",
             replacePrevious = true,
-            timestampMs = finishedAt ?: now
+            timestampMs = finishedAt ?: now,
+            groupId = completionNotificationGroup()
         )
         try {
             java.awt.Toolkit.getDefaultToolkit().beep()
         } catch (e: Throwable) {
             logger.debug("[OpenCode] Completion sound failed: ${e.message}")
         }
+        speakCompletion(COMPLETION_SPEECH_TEXT)
     }
+
+    private fun speakCompletion(text: String) {
+        val override = completionSpeakerOverride
+        if (override != null) {
+            override.speak(text)
+            return
+        }
+        CompletionSpeechService.getInstance().speak(text)
+    }
+
+    /**
+     * IntelliJ's macOS read-aloud announcer blocks behind a hung `say` process, so completion
+     * balloons use a group without read-aloud and the plugin speaks through CompletionSpeaker.
+     * Other platforms keep the existing group where the IDE announcer still works.
+     */
+    private fun completionNotificationGroup(): String =
+        if (CompletionSpeaker.isPlatformSupported()) COMPLETION_NOTIFICATION_GROUP else "OpenCode"
 
     /**
      * The server records completion as epoch milliseconds, but tolerate second-based values
@@ -795,7 +919,8 @@ class OpenCodeService(private val project: Project) : Disposable {
         content: String,
         type: NotificationType = NotificationType.INFORMATION,
         replacePrevious: Boolean = false,
-        timestampMs: Long = System.currentTimeMillis()
+        timestampMs: Long = System.currentTimeMillis(),
+        groupId: String = "OpenCode"
     ) {
         val time = java.time.format.DateTimeFormatter.ofPattern("yyyy-MM-dd HH:mm:ss")
             .format(java.time.Instant.ofEpochMilli(timestampMs).atZone(java.time.ZoneId.systemDefault()))
@@ -804,7 +929,7 @@ class OpenCodeService(private val project: Project) : Disposable {
             if (project.isDisposed) return@invokeLater
             if (replacePrevious) lastIdleNotification?.expire()
             val notification = NotificationGroupManager.getInstance()
-                .getNotificationGroup("OpenCode")
+                .getNotificationGroup(groupId)
                 .createNotification(title, message, type)
                 .setImportant(true)
             if (replacePrevious) lastIdleNotification = notification
@@ -820,6 +945,10 @@ class OpenCodeService(private val project: Project) : Disposable {
     override fun dispose() {
         val basePath = project.basePath
         val released = OpenCodeTerminalFileEditorProvider.forgetProject(project)
+        // Only dispose a project-local test speaker; the shared application speech service stays
+        // alive for other open projects and is disposed with the application.
+        completionSpeakerOverride?.dispose()
+        completionSpeakerOverride = null
         disconnectAndReset(killProcess = false)
         logger.info("[OpenCode] Project closed ($basePath): released $released terminal registration(s), no process killed")
     }
@@ -828,7 +957,7 @@ class OpenCodeService(private val project: Project) : Disposable {
         connectionManagerTask?.cancel(true); sseListener?.disconnect(); isConnected.set(false); isConnecting.set(false)
         turnMessageIds.clear(); turnPendingPayloads.clear(); turnSnapshots.clear(); turnIdleWaiting.clear(); turnBarrierTasks.values.forEach { it.cancel(false) }; turnBarrierTasks.clear()
         pendingCompletionTasks.values.forEach { it.cancel(false) }; pendingCompletionTasks.clear()
-        announcedCompletionKeys.clear(); completionEpoch.clear(); currentTurnMessageKeys.clear(); lastAnnouncementAt.clear(); lastSettledMessageIds.clear(); lastActivityAt.clear()
+        announcedCompletionKeys.clear(); completionEpoch.clear(); currentTurnMessageKeys.clear(); lastAnnouncementAt.clear(); lastSettledMessageIds.clear(); lastActivityAt.clear(); resolvedCompletionTailIds.clear(); completionTurnSeqs.clear()
         if (killProcess) {
             terminateProcess()
             terminalVirtualFile?.let { OpenCodeTerminalFileEditorProvider.disposeWidget(it, null) }

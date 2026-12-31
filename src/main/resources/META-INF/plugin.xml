@@ -57,6 +57,9 @@
   </actions>
 
   <extensions defaultExtensionNs="com.intellij">
+    <!-- Application-level Services -->
+    <applicationService serviceImplementation="ai.opencode.ide.jetbrains.util.CompletionSpeechService"/>
+
     <!-- Project-level Services -->
     <projectService serviceImplementation="ai.opencode.ide.jetbrains.OpenCodeService"/>
     <projectService serviceImplementation="ai.opencode.ide.jetbrains.session.SessionManager"/>
@@ -68,6 +71,8 @@
 
     <!-- Notifications -->
     <notificationGroup id="OpenCode" displayType="BALLOON"/>
+    <!-- Completion balloons stay silent in the IDE announcer; the plugin speaks through CompletionSpeaker so a hung macOS say process cannot queue delayed voices. -->
+    <notificationGroup id="OpenCode Completion" displayType="BALLOON"/>
 
     <toolWindow id="OpenCode"
                 factoryClass="ai.opencode.ide.jetbrains.OpenCodeToolWindowFactory"

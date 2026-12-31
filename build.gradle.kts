@@ -5,7 +5,7 @@ plugins {
 }
 
 group = "ai.opencode"
-version = "1.1.20"
+version = "1.1.21"
 
 repositories {
     mavenCentral()
@@ -41,6 +41,11 @@ intellijPlatform {
         }
 
         changeNotes = """
+            <h2>1.1.21</h2>
+            <ul>
+                <li>Fix: completion voice is now reliable on macOS and shared across all open projects. A hung <code>say</code> process is killed and retried once, and only the latest pending phrase is kept, so voice no longer disappears or plays in a delayed burst when macOS <code>say</code> wedges.</li>
+                <li>Fix: completion announcements no longer repeat for the previous turn when the server message tail lags behind SSE, so stale completions are not announced twice with an old completion time.</li>
+            </ul>
             <h2>1.1.20</h2>
             <ul>
                 <li>New: opening the OpenCode window now maximizes the editor area by minimizing open tool windows (Project/file browser, Terminal, etc.), so OpenCode gets the full PyCharm window by default.</li>

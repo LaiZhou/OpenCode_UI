@@ -20,6 +20,8 @@ class FakeOpenCodeV2Server(val port: Int, val projectDir: String) {
     val activePort: Int get() = server.address.port
     @Volatile var activeSessionIds: Set<String> = setOf("s2")
     @Volatile var finalCompletedAt: Long = 29L
+    @Volatile var latestAssistantId: String = "msg-final"
+    @Volatile var latestFinish: String = "stop"
 
     val patch = "diff --git a/mock-change.txt b/mock-change.txt\n" +
         "index 170bfe9..bf269f4 100644\n" +
@@ -95,7 +97,7 @@ class FakeOpenCodeV2Server(val port: Int, val projectDir: String) {
     private fun messagesJson(): String {
         return """{"data":[
             {"id":"idle-msg","type":"idle","time":{"created":30}},
-            {"id":"msg-final","type":"assistant","finish":"stop","time":{"created":25,"completed":$finalCompletedAt},"agent":"build","model":{"providerID":"mock","id":"mock"},"content":[{"type":"text","text":"done"}]},
+            {"id":"$latestAssistantId","type":"assistant","finish":"$latestFinish","time":{"created":25,"completed":$finalCompletedAt},"agent":"build","model":{"providerID":"mock","id":"mock"},"content":[{"type":"text","text":"done"}]},
             {"id":"msg-tools","type":"assistant","finish":"tool-calls","time":{"created":15,"completed":24},"agent":"build","model":{"providerID":"mock","id":"mock"},"content":[{"type":"tool","id":"call1","name":"write","state":{"status":"completed","input":{}},"time":{"created":16}}]},
             {"id":"msg-user","type":"user","time":{"created":10},"text":"do it"}
         ],"cursor":{"previous":null,"next":null}}"""
