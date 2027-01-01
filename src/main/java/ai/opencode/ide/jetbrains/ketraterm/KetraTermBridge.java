@@ -8,13 +8,8 @@ import com.intellij.ide.plugins.PluginManagerCore;
 import com.intellij.openapi.application.ApplicationManager;
 import com.intellij.openapi.diagnostic.Logger;
 import com.intellij.openapi.extensions.PluginId;
-import com.intellij.ide.ui.UISettings;
 import com.intellij.openapi.fileEditor.FileEditorManager;
-import com.intellij.openapi.fileEditor.FileEditorManagerEvent;
-import com.intellij.openapi.fileEditor.FileEditorManagerListener;
 import com.intellij.openapi.fileEditor.ex.FileEditorManagerEx;
-import com.intellij.openapi.vfs.VirtualFile;
-import com.intellij.util.messages.MessageBusConnection;
 import com.intellij.openapi.project.Project;
 import com.intellij.openapi.ui.Messages;
 import com.intellij.openapi.wm.ToolWindow;
@@ -59,10 +54,6 @@ public final class KetraTermBridge {
     private static final String OPENCODE_TOOL_WINDOW_ID = "OpenCode";
 
     private static final Map<OpenCodeService, Session> SESSIONS = new ConcurrentHashMap<>();
-    private static final Map<Project, OpenCodeTerminalVirtualFile> PROJECT_EDITOR_FILES = new ConcurrentHashMap<>();
-    private static final Map<Project, MessageBusConnection> TABBAR_CONNECTIONS = new ConcurrentHashMap<>();
-    private static final Map<javax.swing.JComponent, javax.swing.border.Border> SPLITTER_ORIGINAL_BORDERS =
-            java.util.Collections.synchronizedMap(new java.util.WeakHashMap<>());
 
     private KetraTermBridge() {}
 
@@ -273,8 +264,6 @@ public final class KetraTermBridge {
 
             OpenCodeTerminalFileEditorProvider.Companion.registerEmbeddedComponent(editorFile,
                     (JComponent) paneComponent, null, project);
-            PROJECT_EDITOR_FILES.put(project, editorFile);
-            installTabBarListener(project);
 
             LOG.info("[OpenCode] Opened KetraTerm terminal in editor tab for port " + port);
             ApplicationManager.getApplication().invokeLater(() -> {
@@ -289,7 +278,6 @@ public final class KetraTermBridge {
                     } catch (Throwable ignored) {
                         // Pinning is best effort.
                     }
-                    applyTabBarVisibility(project, editorFile);
                     focusTerminalComponent(project, editorFile, (JComponent) paneComponent);
                 } catch (Throwable t) {
                     LOG.warn("[OpenCode] Could not show KetraTerm editor tab", t);
@@ -318,7 +306,6 @@ public final class KetraTermBridge {
                     session.paneComponent, null, session.project);
             hideOtherToolWindows(session.project);
             FileEditorManager.getInstance(session.project).openFile(session.editorFile, true);
-            applyTabBarVisibility(session.project, session.editorFile);
             focusTerminalComponent(session.project, session.editorFile, session.paneComponent);
             return true;
         } catch (Throwable t) {
@@ -370,8 +357,6 @@ public final class KetraTermBridge {
         } catch (Exception e) {
             LOG.debug("[OpenCode] Could not close KetraTerm editor tab: " + e.getMessage());
         }
-        PROJECT_EDITOR_FILES.remove(session.project, session.editorFile);
-        applyTabBarVisibility(session.project, null);
         try {
             ContentManager manager = session.toolWindow.getContentManager();
             if (manager.getIndexOfContent(session.content) >= 0) {
@@ -398,120 +383,7 @@ public final class KetraTermBridge {
         } catch (Exception ignored) {
             // Best effort.
         }
-        PROJECT_EDITOR_FILES.remove(session.project, session.editorFile);
-        MessageBusConnection connection = TABBAR_CONNECTIONS.remove(session.project);
-        if (connection != null) {
-            try {
-                connection.disconnect();
-            } catch (Exception ignored) {
-                // Best effort.
-            }
-        }
         setKetraTermStripeButtonVisible(session.project, true);
-    }
-
-    /**
-     * Keeps the editor tab bar hidden while the OpenCode terminal tab is the selected editor, and
-     * restores the standard tab bar as soon as another file is opened/selected.
-     */
-    private static void installTabBarListener(final Project project) {
-        if (project == null || project.isDisposed() || TABBAR_CONNECTIONS.containsKey(project)) return;
-        try {
-            MessageBusConnection connection = project.getMessageBus().connect();
-            connection.subscribe(FileEditorManagerListener.FILE_EDITOR_MANAGER, new FileEditorManagerListener() {
-                @Override
-                public void fileOpened(FileEditorManager source, VirtualFile file) {
-                    refreshTabBarLater(project);
-                }
-
-                @Override
-                public void fileClosed(FileEditorManager source, VirtualFile file) {
-                    refreshTabBarLater(project);
-                }
-
-                @Override
-                public void selectionChanged(FileEditorManagerEvent event) {
-                    refreshTabBarLater(project);
-                }
-            });
-            TABBAR_CONNECTIONS.put(project, connection);
-        } catch (Throwable t) {
-            LOG.debug("[OpenCode] Could not install tab bar listener: " + t.getMessage());
-        }
-    }
-
-    private static void refreshTabBarLater(final Project project) {
-        ApplicationManager.getApplication().invokeLater(() -> {
-            if (!project.isDisposed()) {
-                applyTabBarVisibility(project, PROJECT_EDITOR_FILES.get(project));
-            }
-        });
-    }
-
-    private static void applyTabBarVisibility(Project project, OpenCodeTerminalVirtualFile editorFile) {
-        if (project == null || project.isDisposed()) return;
-        try {
-            FileEditorManager fem = FileEditorManager.getInstance(project);
-            Object window = FileEditorManagerEx.getInstanceEx(project).getCurrentWindow();
-            if (window == null) return;
-            boolean selected = editorFile != null && fem.getSelectedEditor(editorFile) != null;
-            Object pane = window.getClass().getMethod("getTabbedPane").invoke(window);
-            Object tabs = pane.getClass().getMethod("getTabs").invoke(pane);
-            Method setHideTabs = tabs.getClass().getMethod("setHideTabs", boolean.class);
-            if (selected) {
-                setHideTabs.invoke(tabs, true);
-            } else {
-                try {
-                    Method restore = window.getClass().getMethod(
-                            "updateTabsVisibility$intellij_platform_ide_impl", UISettings.class);
-                    restore.invoke(window, UISettings.getInstance());
-                } catch (Throwable ignored) {
-                    setHideTabs.invoke(tabs, false);
-                }
-            }
-            if (tabs instanceof javax.swing.JComponent) {
-                javax.swing.JComponent tabsComponent = (javax.swing.JComponent) tabs;
-                java.awt.Container splitters = findAncestorByClassName(tabsComponent, "EditorsSplitters", 8);
-                if (splitters instanceof javax.swing.JComponent) {
-                    javax.swing.JComponent editorSplitters = (javax.swing.JComponent) splitters;
-                    if (selected) {
-                        if (!SPLITTER_ORIGINAL_BORDERS.containsKey(editorSplitters)) {
-                            SPLITTER_ORIGINAL_BORDERS.put(editorSplitters, editorSplitters.getBorder());
-                        }
-                        // Full-bleed terminal: leave only a 1px hairline at the top.
-                        editorSplitters.setBorder(javax.swing.BorderFactory.createEmptyBorder(1, 0, 0, 0));
-                    } else {
-                        javax.swing.border.Border original = SPLITTER_ORIGINAL_BORDERS.remove(editorSplitters);
-                        if (original != null) {
-                            editorSplitters.setBorder(original);
-                        }
-                    }
-                    editorSplitters.revalidate();
-                    editorSplitters.repaint();
-                }
-                java.awt.Container parent = tabsComponent.getParent();
-                if (parent != null) {
-                    parent.revalidate();
-                    parent.repaint();
-                }
-            }
-        } catch (Throwable t) {
-            LOG.debug("[OpenCode] Could not update editor tab bar: " + t.getMessage());
-        }
-    }
-
-    private static java.awt.Container findAncestorByClassName(java.awt.Component component, String simpleName, int maxHops) {
-        java.awt.Component current = component == null ? null : component.getParent();
-        int hops = 0;
-        while (current != null && hops < maxHops) {
-            String name = current.getClass().getName();
-            if (name.endsWith("." + simpleName) || name.equals(simpleName)) {
-                return current instanceof java.awt.Container ? (java.awt.Container) current : null;
-            }
-            current = current.getParent();
-            hops++;
-        }
-        return null;
     }
 
     /**
@@ -574,7 +446,6 @@ public final class KetraTermBridge {
                         return;
                     }
                 }
-                applyTabBarVisibility(project, editorFile);
                 JComponent target = findTerminalFocusComponent(container);
                 boolean focused = false;
                 if (selected && target != null && target.isShowing()) {
