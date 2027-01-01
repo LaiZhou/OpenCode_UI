@@ -253,6 +253,7 @@ public final class KetraTermBridge {
             };
             OpenCodeTerminalVirtualFile editorFile = new OpenCodeTerminalVirtualFile("OpenCode");
             JComponent focusComponent = findTerminalFocusComponent((JComponent) paneComponent);
+            LOG.info("[OpenCode] Terminal focus target: " + focusComponent.getClass().getName());
             Session session = new Session(service, project, terminalService, tw, content,
                     (JComponent) paneComponent, focusComponent, editorFile, listener);
             holder[0] = session;
@@ -281,7 +282,7 @@ public final class KetraTermBridge {
                     } catch (Throwable ignored) {
                         // Pinning is best effort.
                     }
-                    focusTerminalComponent(focusComponent);
+                    focusTerminalComponent(project, editorFile, focusComponent);
                 } catch (Throwable t) {
                     LOG.warn("[OpenCode] Could not show KetraTerm editor tab", t);
                 }
@@ -309,7 +310,7 @@ public final class KetraTermBridge {
                     session.paneComponent, session.focusComponent, session.project);
             hideOtherToolWindows(session.project);
             FileEditorManager.getInstance(session.project).openFile(session.editorFile, true);
-            focusTerminalComponent(session.focusComponent);
+            focusTerminalComponent(session.project, session.editorFile, session.focusComponent);
             return true;
         } catch (Throwable t) {
             LOG.warn("[OpenCode] Failed to focus KetraTerm", t);
@@ -414,23 +415,65 @@ public final class KetraTermBridge {
     }
 
     /**
-     * Moves keyboard focus into the terminal as soon as the editor tab is actually showing.
-     * The first event-loop turn activates the editor; a short delayed retry covers tab setup.
+     * Moves keyboard focus into the terminal once the editor tab and terminal component are
+     * actually showing. The editor steals focus while the tab is being opened and KetraTerm binds
+     * the terminal asynchronously, so keep retrying briefly until the terminal owns focus.
      */
-    private static void focusTerminalComponent(final JComponent target) {
-        if (target == null) return;
-        Runnable request = () -> {
+    private static void focusTerminalComponent(final Project project, final OpenCodeTerminalVirtualFile editorFile,
+                                               final JComponent target) {
+        if (project == null || target == null) return;
+        final int[] attempts = {0};
+        final int[] stableTicks = {0};
+        final javax.swing.Timer timer = new javax.swing.Timer(60, null);
+        timer.addActionListener(event -> {
             try {
-                if (!target.isShowing()) return;
-                target.requestFocusInWindow();
+                if (project.isDisposed()) {
+                    timer.stop();
+                    return;
+                }
+                attempts[0]++;
+                boolean selected = true;
+                if (editorFile != null) {
+                    FileEditorManager manager = FileEditorManager.getInstance(project);
+                    selected = manager.getSelectedEditor(editorFile) != null;
+                    if (!selected && attempts[0] > 8) {
+                        // Give the opening editor a few ticks, then respect a later tab switch.
+                        timer.stop();
+                        return;
+                    }
+                }
+                boolean focused = false;
+                if (selected && target.isShowing()) {
+                    try {
+                        com.intellij.openapi.wm.IdeFocusManager.getInstance(project).requestFocus(target, true);
+                    } catch (Throwable ignored) {
+                        // Fall back to Swing focus below.
+                    }
+                    target.requestFocusInWindow();
+                    Component owner = java.awt.KeyboardFocusManager.getCurrentKeyboardFocusManager().getFocusOwner();
+                    focused = owner != null && (owner == target || javax.swing.SwingUtilities.isDescendingFrom(owner, target));
+                }
+                stableTicks[0] = focused ? stableTicks[0] + 1 : 0;
+                // Keep re-asserting until the terminal has held focus for ~0.5s, so a late
+                // editor/IDE focus pass cannot steal it right after the tab opens.
+                if (stableTicks[0] >= 8 || attempts[0] >= 60) {
+                    timer.stop();
+                }
             } catch (Throwable ignored) {
-                // Best effort.
+                timer.stop();
             }
-        };
-        ApplicationManager.getApplication().invokeLater(request);
-        javax.swing.Timer retry = new javax.swing.Timer(80, event -> request.run());
-        retry.setRepeats(false);
-        retry.start();
+        });
+        timer.setRepeats(true);
+        timer.start();
+        ApplicationManager.getApplication().invokeLater(() -> {
+            if (project.isDisposed() || !target.isShowing()) return;
+            try {
+                com.intellij.openapi.wm.IdeFocusManager.getInstance(project).requestFocus(target, true);
+            } catch (Throwable ignored) {
+                // Fall back to Swing focus below.
+            }
+            target.requestFocusInWindow();
+        });
     }
 
     /** Same fullscreen treatment as the pre-KetraTerm embedded terminal: hide open tool windows. */
