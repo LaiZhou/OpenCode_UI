@@ -52,7 +52,27 @@ class OpenCodeTerminalFileEditor(
 
     override fun getComponent(): JComponent = embeddedWrapper ?: terminalWidget?.component ?: placeholderComponent
 
-    override fun getPreferredFocusedComponent(): JComponent? = embeddedFocus ?: terminalWidget?.preferredFocusableComponent
+    override fun getPreferredFocusedComponent(): JComponent? {
+        embeddedComponent?.let { root ->
+            findTerminalComponent(root)?.let { return it }
+            return embeddedFocus ?: root
+        }
+        return terminalWidget?.preferredFocusableComponent
+    }
+
+    private fun findTerminalComponent(
+        root: java.awt.Component,
+        depth: Int = 12,
+    ): JComponent? {
+        if (depth < 0) return null
+        if (root is JComponent && root.isFocusable && root.javaClass.name.endsWith(".SwingTerminal")) return root
+        if (root is java.awt.Container) {
+            for (child in root.components) {
+                findTerminalComponent(child, depth - 1)?.let { return it }
+            }
+        }
+        return null
+    }
 
     override fun getName(): String = "OpenCode Terminal"
 

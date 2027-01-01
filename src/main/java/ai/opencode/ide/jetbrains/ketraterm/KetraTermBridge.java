@@ -64,14 +64,13 @@ public final class KetraTermBridge {
         final ToolWindow toolWindow;
         final Content content;
         final JComponent paneComponent;
-        final JComponent focusComponent;
         final OpenCodeTerminalVirtualFile editorFile;
         final ContentManagerListener closeListener;
         volatile boolean closing;
         volatile boolean detached;
 
         Session(OpenCodeService service, Project project, KetraTermProjectTerminalService terminalService,
-                ToolWindow toolWindow, Content content, JComponent paneComponent, JComponent focusComponent,
+                ToolWindow toolWindow, Content content, JComponent paneComponent,
                 OpenCodeTerminalVirtualFile editorFile, ContentManagerListener closeListener) {
             this.service = service;
             this.project = project;
@@ -79,7 +78,6 @@ public final class KetraTermBridge {
             this.toolWindow = toolWindow;
             this.content = content;
             this.paneComponent = paneComponent;
-            this.focusComponent = focusComponent;
             this.editorFile = editorFile;
             this.closeListener = closeListener;
         }
@@ -252,10 +250,8 @@ public final class KetraTermBridge {
                 }
             };
             OpenCodeTerminalVirtualFile editorFile = new OpenCodeTerminalVirtualFile("OpenCode");
-            JComponent focusComponent = findTerminalFocusComponent((JComponent) paneComponent);
-            LOG.info("[OpenCode] Terminal focus target: " + focusComponent.getClass().getName());
             Session session = new Session(service, project, terminalService, tw, content,
-                    (JComponent) paneComponent, focusComponent, editorFile, listener);
+                    (JComponent) paneComponent, editorFile, listener);
             holder[0] = session;
             SESSIONS.put(service, session);
             manager.addContentManagerListener(listener);
@@ -267,7 +263,7 @@ public final class KetraTermBridge {
             if (tw.isVisible()) tw.hide();
 
             OpenCodeTerminalFileEditorProvider.Companion.registerEmbeddedComponent(editorFile,
-                    (JComponent) paneComponent, focusComponent, project);
+                    (JComponent) paneComponent, null, project);
 
             LOG.info("[OpenCode] Opened KetraTerm terminal in editor tab for port " + port);
             ApplicationManager.getApplication().invokeLater(() -> {
@@ -282,7 +278,7 @@ public final class KetraTermBridge {
                     } catch (Throwable ignored) {
                         // Pinning is best effort.
                     }
-                    focusTerminalComponent(project, editorFile, focusComponent);
+                    focusTerminalComponent(project, editorFile, (JComponent) paneComponent);
                 } catch (Throwable t) {
                     LOG.warn("[OpenCode] Could not show KetraTerm editor tab", t);
                 }
@@ -307,10 +303,10 @@ public final class KetraTermBridge {
         try {
             // Re-registering cancels any pending post-close disposal of the hosting editor tab.
             OpenCodeTerminalFileEditorProvider.Companion.registerEmbeddedComponent(session.editorFile,
-                    session.paneComponent, session.focusComponent, session.project);
+                    session.paneComponent, null, session.project);
             hideOtherToolWindows(session.project);
             FileEditorManager.getInstance(session.project).openFile(session.editorFile, true);
-            focusTerminalComponent(session.project, session.editorFile, session.focusComponent);
+            focusTerminalComponent(session.project, session.editorFile, session.paneComponent);
             return true;
         } catch (Throwable t) {
             LOG.warn("[OpenCode] Failed to focus KetraTerm", t);
@@ -390,15 +386,20 @@ public final class KetraTermBridge {
         setKetraTermStripeButtonVisible(session.project, true);
     }
 
-    /** Locates the KetraTerm terminal component that accepts keyboard focus. */
-    private static JComponent findTerminalFocusComponent(JComponent paneComponent) {
+    /**
+     * Locates the KetraTerm terminal component that accepts keyboard focus. The terminal pane is
+     * created asynchronously (the content starts as a startup view), so this must be resolved at
+     * focus time rather than when the tab is created.
+     */
+    private static JComponent findTerminalFocusComponent(JComponent container) {
+        if (container == null) return null;
         try {
-            Component terminal = findDescendantByClassName(paneComponent, "SwingTerminal", 12);
+            Component terminal = findDescendantByClassName(container, "SwingTerminal", 12);
             if (terminal instanceof JComponent && terminal.isFocusable()) return (JComponent) terminal;
         } catch (Throwable ignored) {
-            // Fall back to the pane component.
+            // Terminal not created yet.
         }
-        return paneComponent;
+        return null;
     }
 
     private static Component findDescendantByClassName(Component root, String name, int depth) {
@@ -420,8 +421,8 @@ public final class KetraTermBridge {
      * the terminal asynchronously, so keep retrying briefly until the terminal owns focus.
      */
     private static void focusTerminalComponent(final Project project, final OpenCodeTerminalVirtualFile editorFile,
-                                               final JComponent target) {
-        if (project == null || target == null) return;
+                                               final JComponent container) {
+        if (project == null || container == null) return;
         final int[] attempts = {0};
         final int[] stableTicks = {0};
         final javax.swing.Timer timer = new javax.swing.Timer(60, null);
@@ -442,8 +443,9 @@ public final class KetraTermBridge {
                         return;
                     }
                 }
+                JComponent target = findTerminalFocusComponent(container);
                 boolean focused = false;
-                if (selected && target.isShowing()) {
+                if (selected && target != null && target.isShowing()) {
                     try {
                         com.intellij.openapi.wm.IdeFocusManager.getInstance(project).requestFocus(target, true);
                     } catch (Throwable ignored) {
@@ -456,7 +458,10 @@ public final class KetraTermBridge {
                 stableTicks[0] = focused ? stableTicks[0] + 1 : 0;
                 // Keep re-asserting until the terminal has held focus for ~0.5s, so a late
                 // editor/IDE focus pass cannot steal it right after the tab opens.
-                if (stableTicks[0] >= 8 || attempts[0] >= 60) {
+                if (stableTicks[0] >= 8 || attempts[0] >= 80) {
+                    if (stableTicks[0] >= 8) {
+                        LOG.info("[OpenCode] Terminal focus acquired");
+                    }
                     timer.stop();
                 }
             } catch (Throwable ignored) {
@@ -465,15 +470,6 @@ public final class KetraTermBridge {
         });
         timer.setRepeats(true);
         timer.start();
-        ApplicationManager.getApplication().invokeLater(() -> {
-            if (project.isDisposed() || !target.isShowing()) return;
-            try {
-                com.intellij.openapi.wm.IdeFocusManager.getInstance(project).requestFocus(target, true);
-            } catch (Throwable ignored) {
-                // Fall back to Swing focus below.
-            }
-            target.requestFocusInWindow();
-        });
     }
 
     /** Same fullscreen treatment as the pre-KetraTerm embedded terminal: hide open tool windows. */
