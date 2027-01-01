@@ -61,6 +61,8 @@ public final class KetraTermBridge {
     private static final Map<OpenCodeService, Session> SESSIONS = new ConcurrentHashMap<>();
     private static final Map<Project, OpenCodeTerminalVirtualFile> PROJECT_EDITOR_FILES = new ConcurrentHashMap<>();
     private static final Map<Project, MessageBusConnection> TABBAR_CONNECTIONS = new ConcurrentHashMap<>();
+    private static final Map<javax.swing.JComponent, javax.swing.border.Border> SPLITTER_ORIGINAL_BORDERS =
+            java.util.Collections.synchronizedMap(new java.util.WeakHashMap<>());
 
     private KetraTermBridge() {}
 
@@ -468,7 +470,26 @@ public final class KetraTermBridge {
                 }
             }
             if (tabs instanceof javax.swing.JComponent) {
-                java.awt.Container parent = ((javax.swing.JComponent) tabs).getParent();
+                javax.swing.JComponent tabsComponent = (javax.swing.JComponent) tabs;
+                java.awt.Container splitters = findAncestorByClassName(tabsComponent, "EditorsSplitters", 8);
+                if (splitters instanceof javax.swing.JComponent) {
+                    javax.swing.JComponent editorSplitters = (javax.swing.JComponent) splitters;
+                    if (selected) {
+                        if (!SPLITTER_ORIGINAL_BORDERS.containsKey(editorSplitters)) {
+                            SPLITTER_ORIGINAL_BORDERS.put(editorSplitters, editorSplitters.getBorder());
+                        }
+                        // Full-bleed terminal: leave only a 1px hairline at the top.
+                        editorSplitters.setBorder(javax.swing.BorderFactory.createEmptyBorder(1, 0, 0, 0));
+                    } else {
+                        javax.swing.border.Border original = SPLITTER_ORIGINAL_BORDERS.remove(editorSplitters);
+                        if (original != null) {
+                            editorSplitters.setBorder(original);
+                        }
+                    }
+                    editorSplitters.revalidate();
+                    editorSplitters.repaint();
+                }
+                java.awt.Container parent = tabsComponent.getParent();
                 if (parent != null) {
                     parent.revalidate();
                     parent.repaint();
@@ -477,6 +498,20 @@ public final class KetraTermBridge {
         } catch (Throwable t) {
             LOG.debug("[OpenCode] Could not update editor tab bar: " + t.getMessage());
         }
+    }
+
+    private static java.awt.Container findAncestorByClassName(java.awt.Component component, String simpleName, int maxHops) {
+        java.awt.Component current = component == null ? null : component.getParent();
+        int hops = 0;
+        while (current != null && hops < maxHops) {
+            String name = current.getClass().getName();
+            if (name.endsWith("." + simpleName) || name.equals(simpleName)) {
+                return current instanceof java.awt.Container ? (java.awt.Container) current : null;
+            }
+            current = current.getParent();
+            hops++;
+        }
+        return null;
     }
 
     /**
