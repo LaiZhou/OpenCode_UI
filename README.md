@@ -1,5 +1,7 @@
 # OpenCode JetBrains Plugin
 
+[English](README.md) | [简体中文](README.zh-CN.md)
+
 [![JetBrains Plugin](https://img.shields.io/badge/JetBrains-Plugin-blue)](https://plugins.jetbrains.com)
 [![OpenCode](https://img.shields.io/badge/OpenCode-AI%20Agent-green)](https://opencode.ai)
 
