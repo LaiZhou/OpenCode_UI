@@ -22,7 +22,9 @@ import javax.swing.JComponent
 class OpenCodeTerminalFileEditor(
     private val project: Project,
     private val virtualFile: OpenCodeTerminalVirtualFile,
-    val terminalWidget: ShellTerminalWidget?
+    val terminalWidget: ShellTerminalWidget?,
+    private val embeddedComponent: JComponent? = null,
+    private val embeddedFocus: JComponent? = null,
 ) : UserDataHolderBase(), FileEditor {
 
     private val logger = Logger.getInstance(OpenCodeTerminalFileEditor::class.java)
@@ -38,9 +40,19 @@ class OpenCodeTerminalFileEditor(
         logger.debug("Created OpenCode terminal editor for: ${virtualFile.name} (widget=${if(terminalWidget!=null) "present" else "null"})")
     }
 
-    override fun getComponent(): JComponent = terminalWidget?.component ?: placeholderComponent
+    private val embeddedWrapper: JComponent? by lazy {
+        embeddedComponent?.let { content ->
+            javax.swing.JPanel(java.awt.BorderLayout()).apply {
+                isOpaque = true
+                background = content.background ?: java.awt.Color(0x10, 0x10, 0x10)
+                add(content, java.awt.BorderLayout.CENTER)
+            }
+        }
+    }
 
-    override fun getPreferredFocusedComponent(): JComponent? = terminalWidget?.preferredFocusableComponent
+    override fun getComponent(): JComponent = embeddedWrapper ?: terminalWidget?.component ?: placeholderComponent
+
+    override fun getPreferredFocusedComponent(): JComponent? = embeddedFocus ?: terminalWidget?.preferredFocusableComponent
 
     override fun getName(): String = "OpenCode Terminal"
 

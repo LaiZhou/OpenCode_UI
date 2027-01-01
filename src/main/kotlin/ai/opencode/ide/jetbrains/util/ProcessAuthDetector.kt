@@ -65,9 +65,13 @@ object ProcessAuthDetector {
                 // So if it's named "opencode", it's our target. No need to check for "serve" or "web" args,
                 // as the user might run it in TUI mode or other future modes.
                 if (isOpenCodeProcess) {
-                    val password = extractEnvVar(line, "OPENCODE_SERVER_PASSWORD")
-                    val username = extractEnvVar(line, "OPENCODE_SERVER_USERNAME") ?: "opencode"
-                    
+                    val v2Password = extractEnvVar(line, "OPENCODE_PASSWORD")
+                    val v1Password = extractEnvVar(line, "OPENCODE_SERVER_PASSWORD")
+                    val password = v2Password ?: v1Password
+                    // V2 always uses the username "opencode". V1 may override it.
+                    val username = if (v2Password != null) "opencode"
+                    else extractEnvVar(line, "OPENCODE_SERVER_USERNAME") ?: "opencode"
+
                     if (password != null) {
                         // Note: Password is not logged for security reasons
                         logger.info("Detected authentication for port $port: username=$username")
@@ -163,26 +167,31 @@ object ProcessAuthDetector {
             // PowerShell command to get environment variables of a process
             val psCommand = """
                 (Get-Process -Id $pid).StartInfo.EnvironmentVariables | 
-                Where-Object { ${'$'}_.Key -like 'OPENCODE_SERVER_*' } | 
+                Where-Object { ${'$'}_.Key -eq 'OPENCODE_PASSWORD' -or ${'$'}_.Key -like 'OPENCODE_SERVER_*' } |
                 ForEach-Object { "${'$'}(${'$'}_.Key)=${'$'}(${'$'}_.Value)" }
             """.trimIndent()
             
             val output = runCommand(listOf("powershell", "-Command", psCommand)) ?: return ServerAuth()
             
-            var password: String? = null
+            var v2Password: String? = null
+            var v1Password: String? = null
             var username: String? = null
-            
+
             for (line in output.stdoutLines) {
-                if (line.startsWith("OPENCODE_SERVER_PASSWORD=")) {
-                    password = line.substringAfter("=")
+                if (line.startsWith("OPENCODE_PASSWORD=")) {
+                    v2Password = line.substringAfter("=")
+                } else if (line.startsWith("OPENCODE_SERVER_PASSWORD=")) {
+                    v1Password = line.substringAfter("=")
                 } else if (line.startsWith("OPENCODE_SERVER_USERNAME=")) {
                     username = line.substringAfter("=")
                 }
             }
-            
+
+            val password = v2Password ?: v1Password
             if (password != null) {
-                logger.info("Detected authentication via PowerShell: username=${username ?: "opencode"}")
-                return ServerAuth(username ?: "opencode", password)
+                val resolvedUsername = if (v2Password != null) "opencode" else username ?: "opencode"
+                logger.info("Detected authentication via PowerShell: username=$resolvedUsername")
+                return ServerAuth(resolvedUsername, password)
             }
             
             logger.debug("PowerShell could not retrieve environment variables, falling back to no-auth")

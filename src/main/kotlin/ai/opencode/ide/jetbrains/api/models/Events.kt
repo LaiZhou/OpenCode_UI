@@ -162,6 +162,13 @@ class OpenCodeEventDeserializer : JsonDeserializer<OpenCodeEvent> {
         val jsonObject = json.asJsonObject
         val eventType = jsonObject.get("type")?.asString ?: return UnknownEvent("unknown")
 
+        // V2 events carry their payload under `data`; V1 events use `properties`.
+        // The two envelopes are unambiguous, so route V2 to the translator regardless of
+        // which protocol created the listener.
+        if (!jsonObject.has("properties") && jsonObject.get("data")?.isJsonObject == true) {
+            return translateV2Event(eventType, jsonObject.getAsJsonObject("data"))
+        }
+
         return when (eventType) {
             "session.diff" -> context.deserialize(json, SessionDiffEvent::class.java)
             "session.idle" -> context.deserialize(json, SessionIdleEvent::class.java)
@@ -175,4 +182,68 @@ class OpenCodeEventDeserializer : JsonDeserializer<OpenCodeEvent> {
             else -> UnknownEvent(eventType)
         }
     }
+
+    private fun translateV2Event(eventType: String, data: JsonObject): OpenCodeEvent {
+        return when (eventType) {
+            "session.status" -> {
+                val sessionID = data.stringOrNull("sessionID") ?: return UnknownEvent(eventType)
+                val statusObj = data.get("status")?.takeIf { it.isJsonObject }?.asJsonObject
+                    ?: return UnknownEvent(eventType)
+                val status = SessionStatusType(
+                    type = statusObj.stringOrNull("type") ?: "idle",
+                    attempt = statusObj.get("attempt")?.takeIf { it.isJsonPrimitive }?.asInt,
+                    message = statusObj.stringOrNull("message"),
+                    next = statusObj.get("next")?.takeIf { it.isJsonPrimitive }?.asLong
+                )
+                SessionStatusEvent(properties = SessionStatusProperties(sessionID, status))
+            }
+            "session.idle" -> {
+                val sessionID = data.stringOrNull("sessionID") ?: return UnknownEvent(eventType)
+                SessionIdleEvent(properties = SessionIdleProperties(sessionID))
+            }
+            "session.execution.started" -> {
+                val sessionID = data.stringOrNull("sessionID") ?: return UnknownEvent(eventType)
+                SessionStatusEvent(
+                    properties = SessionStatusProperties(sessionID, SessionStatusType("busy"))
+                )
+            }
+            "session.execution.succeeded", "session.execution.failed", "session.execution.interrupted" -> {
+                // V2 signals turn completion with session.execution.* (its streaming event log
+                // does not emit V1's session.status idle/session.idle pair for normal turns).
+                val sessionID = data.stringOrNull("sessionID") ?: return UnknownEvent(eventType)
+                SessionStatusEvent(
+                    properties = SessionStatusProperties(sessionID, SessionStatusType("idle"))
+                )
+            }
+            "session.step.started", "session.step.ended", "session.step.failed",
+            "session.step.first-token", "session.step.streamed" -> {
+                val sessionID = data.stringOrNull("sessionID") ?: return UnknownEvent(eventType)
+                val messageID = data.stringOrNull("assistantMessageID") ?: return UnknownEvent(eventType)
+                val part = JsonObject().apply {
+                    addProperty("type", "step")
+                    addProperty("sessionID", sessionID)
+                    addProperty("messageID", messageID)
+                }
+                MessagePartUpdatedEvent(properties = MessagePartUpdatedProperties(part))
+            }
+            "session.message.content.updated" -> {
+                val sessionID = data.stringOrNull("sessionID") ?: return UnknownEvent(eventType)
+                val messageID = data.stringOrNull("messageID") ?: return UnknownEvent(eventType)
+                val part = JsonObject().apply {
+                    addProperty("type", "content")
+                    addProperty("sessionID", sessionID)
+                    addProperty("messageID", messageID)
+                }
+                MessagePartUpdatedEvent(properties = MessagePartUpdatedProperties(part))
+            }
+            "filesystem.changed" -> {
+                val file = data.stringOrNull("file") ?: return UnknownEvent(eventType)
+                FileEditedEvent(properties = FileEditedProperties(file))
+            }
+            else -> UnknownEvent(eventType)
+        }
+    }
+
+    private fun JsonObject.stringOrNull(name: String): String? =
+        get(name)?.takeIf { it.isJsonPrimitive }?.asString
 }

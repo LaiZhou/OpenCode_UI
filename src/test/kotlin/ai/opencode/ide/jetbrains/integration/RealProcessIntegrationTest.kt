@@ -1,6 +1,7 @@
 package ai.opencode.ide.jetbrains.integration
 
 import ai.opencode.ide.jetbrains.OpenCodeService
+import ai.opencode.ide.jetbrains.api.ApiProtocol
 import ai.opencode.ide.jetbrains.api.OpenCodeApiClient
 import ai.opencode.ide.jetbrains.diff.DiffViewerService
 import ai.opencode.ide.jetbrains.session.SessionManager
@@ -15,24 +16,53 @@ class RealProcessIntegrationTest : BasePlatformTestCase() {
 
     private var process: Process? = null
     private var port: Int = 0
+    private var tempHome: File? = null
+    private var serverPassword: String = "testsecret"
+    private var expectedProtocol: ApiProtocol = ApiProtocol.V2
 
     override fun setUp() {
         super.setUp()
         // Find an available port first
         port = PortFinder.findAvailablePort()
-        
+
         // Find opencode executable
         val path = System.getenv("PATH").split(File.pathSeparator)
             .map { File(it, "opencode") }
             .firstOrNull { it.exists() && it.canExecute() }
-            ?.absolutePath ?: throw IllegalStateException("opencode binary not found in PATH")
+            ?.absolutePath ?: File(System.getProperty("user.home"), ".opencode/bin/opencode")
+            .takeIf { it.exists() && it.canExecute() }?.absolutePath
+            ?: throw IllegalStateException("opencode binary not found in PATH")
 
-        println("Launching opencode: $path serve --port $port")
-        
-        val pb = ProcessBuilder(path, "serve", "--port", "$port")
+        expectedProtocol = detectCliProtocol(path)
+        val home = File(System.getProperty("java.io.tmpdir"), "ocui-real-server-" + System.nanoTime())
+        home.mkdirs()
+        tempHome = home
+        File(home, ".config/opencode").mkdirs()
+        File(home, ".local/share").mkdirs()
+        File(home, ".cache").mkdirs()
+
+        println("Launching opencode ($expectedProtocol): $path serve --port $port")
+        val projectDir = File(project.basePath ?: home.absolutePath)
+        projectDir.mkdirs()
+        val pb = ProcessBuilder(path, "serve", "--hostname", "127.0.0.1", "--port", "$port")
+        pb.directory(projectDir)
         pb.redirectErrorStream(true)
+        pb.environment().apply {
+            put("HOME", home.absolutePath)
+            put("XDG_CONFIG_HOME", File(home, ".config").absolutePath)
+            put("XDG_DATA_HOME", File(home, ".local/share").absolutePath)
+            put("XDG_CACHE_HOME", File(home, ".cache").absolutePath)
+            remove("OPENCODE_CONFIG")
+            remove("OPENCODE_CONFIG_CONTENT")
+            if (expectedProtocol == ApiProtocol.V2) {
+                remove("OPENCODE_SERVER_PASSWORD")
+                put("OPENCODE_PASSWORD", serverPassword)
+            } else {
+                put("OPENCODE_SERVER_PASSWORD", serverPassword)
+            }
+        }
         process = pb.start()
-        
+
         // Start a thread to read stdout to prevent blocking and verify startup
         Thread {
             try {
@@ -43,12 +73,23 @@ class RealProcessIntegrationTest : BasePlatformTestCase() {
                 // Ignore stream closed
             }
         }.start()
-        
+
         // Wait for port to be open and HEALTHY
         val ready = PortFinder.waitForPort(port, "127.0.0.1", 15000, true)
         if (!ready) {
             throw IllegalStateException("opencode server failed to start on port $port")
         }
+    }
+
+    private fun detectCliProtocol(binary: String): ApiProtocol {
+        val out = try {
+            com.intellij.execution.process.CapturingProcessHandler(
+                com.intellij.execution.configurations.GeneralCommandLine(binary, "--version")
+            ).runProcess(5000).stdout
+        } catch (_: Exception) {
+            ""
+        }
+        return ApiProtocol.fromCliVersion(out)
     }
 
     override fun tearDown() {
@@ -59,6 +100,10 @@ class RealProcessIntegrationTest : BasePlatformTestCase() {
                 process?.destroyForcibly()
             }
         } finally {
+            try {
+                tempHome?.deleteRecursively()
+            } catch (_: Exception) {
+            }
             super.tearDown()
         }
     }
@@ -67,22 +112,22 @@ class RealProcessIntegrationTest : BasePlatformTestCase() {
         val service = project.service<OpenCodeService>()
         val sm = project.service<SessionManager>()
         val dvs = project.service<DiffViewerService>()
-        
-        val client = OpenCodeApiClient("127.0.0.1", port)
-        
+
+        val client = OpenCodeApiClient("127.0.0.1", port, "opencode", serverPassword)
+
         // Inject dependencies
         service.setTestDeps(sm, dvs, client)
-        
+
         // Connect
         println("Connecting plugin to real server on port $port...")
         val connectMethod = OpenCodeService::class.java.getDeclaredMethod("connectToSse")
         connectMethod.isAccessible = true
         connectMethod.invoke(service)
-        
+
         // Verify SSE connection establishment (wait up to 5s)
         val connectedField = OpenCodeService::class.java.getDeclaredField("isConnected")
         connectedField.isAccessible = true
-        
+
         var connected = false
         val start = System.currentTimeMillis()
         while (System.currentTimeMillis() - start < 5000) {
@@ -93,19 +138,50 @@ class RealProcessIntegrationTest : BasePlatformTestCase() {
             }
             Thread.sleep(100)
         }
-        
+
         assertTrue("Failed to establish SSE connection to real server", connected)
         println("SSE Connection established.")
-        
-        // Verify API Call
-        try {
-            // Try to get a dummy session (Must start with "ses" to pass validation)
-            val session = client.getSession("ses-test-session", project.basePath ?: ".")
+
+        val directory = project.basePath ?: "."
+        if (expectedProtocol == ApiProtocol.V2) {
+            // Exercise the real V2 endpoints against the isolated 2.5.x server.
+            val createUrl = java.net.URL("http://127.0.0.1:$port/api/session")
+            val conn = createUrl.openConnection(java.net.Proxy.NO_PROXY) as java.net.HttpURLConnection
+            conn.requestMethod = "POST"
+            conn.doOutput = true
+            conn.setRequestProperty("Content-Type", "application/json")
+            val basic = java.util.Base64.getEncoder().encodeToString("opencode:$serverPassword".toByteArray())
+            conn.setRequestProperty("Authorization", "Basic $basic")
+            val payload = com.google.gson.JsonObject().apply {
+                addProperty("title", "real-v2-api-test")
+                add("location", com.google.gson.JsonObject().apply {
+                    addProperty("directory", File(directory).absolutePath)
+                })
+            }
+            conn.outputStream.use { it.write(payload.toString().toByteArray()) }
+            assertEquals(200, conn.responseCode)
+            val body = conn.inputStream.bufferedReader().use { it.readText() }
+            val sessionId = com.google.gson.JsonParser.parseString(body).asJsonObject
+                .getAsJsonObject("data").get("id").asString
+            conn.disconnect()
+
+            val sessions = client.getSessions(directory)
+            assertTrue("Created session missing from V2 list: ${sessions.map { it.id }}", sessions.any { it.id == sessionId })
+            val session = client.getSession(sessionId, directory)
+            assertNotNull("V2 getSession returned null", session)
+            assertEquals(sessionId, session?.id)
+            val statuses = client.getSessionStatuses(directory)
+            assertNotNull(statuses)
+            val diffs = client.getSessionDiff(sessionId, directory)
+            assertNotNull(diffs)
+            assertEquals(ApiProtocol.V2, client.cachedProtocolOrNull())
+        } else {
+            // V1: keep the legacy route regression check.
+            val sessions = client.getSessions(directory)
+            assertNotNull(sessions)
+            val session = client.getSession("ses-test-session", directory)
             println("API getSession returned: $session")
-            // Reaching here implies network success
-        } catch (e: Exception) {
-            e.printStackTrace()
-            fail("API call failed: ${e.message}")
+            assertEquals(ApiProtocol.V1, client.cachedProtocolOrNull())
         }
     }
 
@@ -114,9 +190,7 @@ class RealProcessIntegrationTest : BasePlatformTestCase() {
         val sm = project.service<SessionManager>()
         // We don't really need a real client for this test as we invoke SM methods directly, 
         // but we need to inject dependencies to satisfy the service structure if needed.
-        val client = OpenCodeApiClient("127.0.0.1", port)
-        
-        // Mock DiffViewerService to capture entries without trying to open real UI windows
+        val client = OpenCodeApiClient("127.0.0.1", port, "opencode", serverPassword)
         val mockDiffViewer = object : DiffViewerService(project) {
             override fun showMultiFileDiff(entries: List<ai.opencode.ide.jetbrains.api.models.DiffEntry>, initialIndex: Int?) {
                 println("MockViewer showing ${entries.size} diffs")
@@ -215,8 +289,8 @@ class RealProcessIntegrationTest : BasePlatformTestCase() {
     fun testEmptyFileSafety() {
         val service = project.service<OpenCodeService>()
         val sm = project.service<SessionManager>()
-        val client = OpenCodeApiClient("127.0.0.1", port)
-        
+        val client = OpenCodeApiClient("127.0.0.1", port, "opencode", serverPassword)
+
         val mockDiffViewer = object : DiffViewerService(project) {
             override fun showMultiFileDiff(entries: List<ai.opencode.ide.jetbrains.api.models.DiffEntry>, initialIndex: Int?) {}
         }

@@ -68,36 +68,76 @@ object PortFinder {
      * Supports HTTP Basic Authentication if credentials are provided.
      */
     fun isOpenCodeRunningOnPort(
-        port: Int, 
+        port: Int,
         hostname: String = "127.0.0.1",
         username: String? = null,
         password: String? = null
     ): Boolean {
+        // V2: /api/info returns JSON for a reachable server, 401 when auth is required.
+        // V1's SPA fallback can answer 200 HTML to /api/info, so inspect the body/content.
+        probe(hostname, port, "/api/info", username, password)?.let { result ->
+            if (result.code == 401 || result.code == 403) {
+                logger.debug("Detected authenticated OpenCode endpoint on $hostname:$port")
+                return true
+            }
+            if (result.code == 200 && result.isJson && result.body.contains("\"version\"") &&
+                (result.body.contains("\"paths\"") || result.body.contains("\"capabilities\""))) {
+                return true
+            }
+        }
+        // V1: /global/health returns JSON {"healthy":true,"version":...}. V2 serves HTML
+        // SPA fallback for this path, which must not be mistaken for a healthy V1 server.
+        probe(hostname, port, "/global/health", username, password)?.let { result ->
+            if (result.code == 401 || result.code == 403) {
+                logger.debug("Detected authenticated legacy OpenCode endpoint on $hostname:$port")
+                return true
+            }
+            if (result.code == 200 &&
+                (result.isJson && (result.body.contains("\"healthy\"") || result.body.contains("\"version\"")) ||
+                    result.body.trim() == "OK")) {
+                return true
+            }
+        }
+        logger.debug("Health check failed for $hostname:$port (not an OpenCode server)")
+        return false
+    }
+
+    private data class ProbeResult(val code: Int, val body: String, val isJson: Boolean)
+
+    private fun probe(
+        hostname: String,
+        port: Int,
+        path: String,
+        username: String?,
+        password: String?
+    ): ProbeResult? {
         return try {
-            val url = java.net.URL("http://$hostname:$port/global/health")
+            val url = java.net.URL("http://$hostname:$port$path")
             val connection = url.openConnection(Proxy.NO_PROXY) as java.net.HttpURLConnection
             connection.connectTimeout = CONNECT_TIMEOUT_MS
             connection.readTimeout = READ_TIMEOUT_MS
             connection.requestMethod = "GET"
             connection.instanceFollowRedirects = false
-            
+
             if (username != null && password != null) {
                 val credentials = "$username:$password"
                 val encodedCredentials = java.util.Base64.getEncoder().encodeToString(credentials.toByteArray())
                 connection.setRequestProperty("Authorization", "Basic $encodedCredentials")
             }
-            
+
             val responseCode = connection.responseCode
-            connection.disconnect()
-            
-            val isHealthy = responseCode == 200 || responseCode == 401 || responseCode == 403
-            if (!isHealthy) {
-                logger.debug("Health check failed for $hostname:$port. Response code: $responseCode")
+            val stream = if (responseCode in 200..299) connection.inputStream else connection.errorStream
+            val body = try {
+                stream?.use { it.readBytes().toString(Charsets.UTF_8).take(4096) } ?: ""
+            } catch (_: Exception) {
+                ""
             }
-            isHealthy
+            val contentType = connection.contentType ?: ""
+            connection.disconnect()
+            ProbeResult(responseCode, body, contentType.contains("json", ignoreCase = true))
         } catch (e: Exception) {
-            logger.debug("Health check failed for $hostname:$port. Error: ${e.message}")
-            false
+            logger.debug("Health probe $path failed for $hostname:$port. Error: ${e.message}")
+            null
         }
     }
 

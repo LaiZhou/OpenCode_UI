@@ -19,9 +19,15 @@
   ]]></description>
 
   <depends>com.intellij.modules.platform</depends>
+  <depends>com.intellij.modules.lang</depends>
   <depends>org.jetbrains.plugins.terminal</depends>
+  <!-- KetraTerm engine was merged into this plugin; disable a separately installed KetraTerm. -->
+  <depends>Git4Idea</depends>
+  <incompatible-with>io.github.ketraterm.terminal</incompatible-with>
   <!-- JCEF Browser Support (Optional) -->
   <depends optional="true" config-file="opencode-web-support.xml">com.intellij.modules.jcef</depends>
+
+  <resource-bundle>messages.MyMessageBundle</resource-bundle>
 
   <actions>
     <action id="OpenCode.QuickLaunch"
@@ -54,9 +60,103 @@
       <keyboard-shortcut keymap="Mac OS X" first-keystroke="alt meta K"/>
       <keyboard-shortcut keymap="Mac OS X 10.5+" first-keystroke="alt meta K"/>
     </action>
+
+    <!-- KetraTerm terminal actions (merged engine) -->
+        <action id="KetraTerm.Terminal.CopySelection"
+                class="io.github.ketraterm.intellij.ui.KetraTermCopySelectionAction">
+            <keyboard-shortcut keymap="Mac OS X" first-keystroke="meta C"/>
+            <keyboard-shortcut keymap="Mac OS X 10.5+" first-keystroke="meta C"/>
+        </action>
+
+        <action id="KetraTerm.Terminal.PasteClipboard"
+                class="io.github.ketraterm.intellij.ui.KetraTermPasteClipboardAction">
+            <keyboard-shortcut keymap="Mac OS X" first-keystroke="meta V"/>
+            <keyboard-shortcut keymap="Mac OS X 10.5+" first-keystroke="meta V"/>
+        </action>
+
+        <action id="KetraTerm.Terminal.OpenSearch"
+                class="io.github.ketraterm.intellij.ui.KetraTermOpenSearchAction">
+            <keyboard-shortcut keymap="$default" first-keystroke="control F"/>
+            <keyboard-shortcut keymap="Mac OS X" first-keystroke="control F" remove="true"/>
+            <keyboard-shortcut keymap="Mac OS X 10.5+" first-keystroke="control F" remove="true"/>
+            <keyboard-shortcut keymap="Mac OS X" first-keystroke="meta F"/>
+            <keyboard-shortcut keymap="Mac OS X 10.5+" first-keystroke="meta F"/>
+        </action>
+
+        <action id="KetraTerm.Terminal.RequestSuggestions"
+                class="io.github.ketraterm.intellij.ui.KetraTermRequestSuggestionsAction">
+            <keyboard-shortcut keymap="$default" first-keystroke="control SPACE"/>
+        </action>
+
+        <action id="KetraTerm.Terminal.SelectAll"
+                class="io.github.ketraterm.intellij.ui.KetraTermSelectAllAction"/>
+
+        <action id="KetraTerm.Terminal.ClearScreen"
+                class="io.github.ketraterm.intellij.ui.KetraTermClearScreenAction"/>
+
+        <action id="KetraTerm.Terminal.NewTab"
+                class="io.github.ketraterm.intellij.ui.KetraTermNewTabAction"/>
+
+        <action id="KetraTerm.Terminal.CloseTab"
+                class="io.github.ketraterm.intellij.ui.KetraTermCloseTabAction"/>
+
+        <action id="KetraTerm.Terminal.RenameTab"
+                class="io.github.ketraterm.intellij.ui.KetraTermRenameTabAction"/>
+
+        <action id="KetraTerm.Terminal.OpenTerminalHere"
+                class="io.github.ketraterm.intellij.ui.KetraTermOpenTerminalHereAction">
+            <add-to-group group-id="RevealGroup"/>
+        </action>
+
+        <action id="KetraTerm.Terminal.ScrollPageUp"
+                class="io.github.ketraterm.intellij.ui.KetraTermScrollPageUpAction">
+            <keyboard-shortcut keymap="$default" first-keystroke="shift PAGE_UP"/>
+        </action>
+
+        <action id="KetraTerm.Terminal.ScrollPageDown"
+                class="io.github.ketraterm.intellij.ui.KetraTermScrollPageDownAction">
+            <keyboard-shortcut keymap="$default" first-keystroke="shift PAGE_DOWN"/>
+        </action>
+        <action id="KetraTerm.Terminal.ScrollOldest" class="io.github.ketraterm.intellij.ui.KetraTermScrollOldestAction">
+            <keyboard-shortcut keymap="$default" first-keystroke="shift HOME"/>
+        </action>
+        <action id="KetraTerm.Terminal.ScrollLive" class="io.github.ketraterm.intellij.ui.KetraTermScrollLiveAction">
+            <keyboard-shortcut keymap="$default" first-keystroke="shift END"/>
+        </action>
+        <action id="KetraTerm.Terminal.PreviousCommand" class="io.github.ketraterm.intellij.ui.KetraTermPreviousCommandAction">
+            <keyboard-shortcut keymap="$default" first-keystroke="control alt UP"/>
+        </action>
+        <action id="KetraTerm.Terminal.NextCommand" class="io.github.ketraterm.intellij.ui.KetraTermNextCommandAction">
+            <keyboard-shortcut keymap="$default" first-keystroke="control alt DOWN"/>
+        </action>
+        <action id="KetraTerm.Terminal.CopyCommand" class="io.github.ketraterm.intellij.ui.KetraTermCopyCommandAction"/>
+        <action id="KetraTerm.Terminal.SelectCommandOutput" class="io.github.ketraterm.intellij.ui.KetraTermSelectCommandOutputAction"/>
+        <action id="KetraTerm.Terminal.CopyCommandOutput" class="io.github.ketraterm.intellij.ui.KetraTermCopyCommandOutputAction"/>
+        <action id="KetraTerm.Terminal.ExportCommandOutput" class="io.github.ketraterm.intellij.ui.KetraTermExportCommandOutputAction"/>
+        <action id="KetraTerm.Search.NextMatch" class="io.github.ketraterm.intellij.ui.KetraTermNextSearchMatchAction">
+            <keyboard-shortcut keymap="$default" first-keystroke="ENTER"/>
+        </action>
+        <action id="KetraTerm.Search.PreviousMatch" class="io.github.ketraterm.intellij.ui.KetraTermPreviousSearchMatchAction">
+            <keyboard-shortcut keymap="$default" first-keystroke="shift ENTER"/>
+        </action>
+        <action id="KetraTerm.Search.Close" class="io.github.ketraterm.intellij.ui.KetraTermCloseSearchAction">
+            <keyboard-shortcut keymap="$default" first-keystroke="ESCAPE"/>
+        </action>
+        <action id="KetraTerm.Search.MatchCase" class="io.github.ketraterm.intellij.ui.KetraTermSearchMatchCaseAction">
+            <keyboard-shortcut keymap="$default" first-keystroke="alt C"/>
+        </action>
+        <action id="KetraTerm.Search.WholeWord" class="io.github.ketraterm.intellij.ui.KetraTermSearchWholeWordAction">
+            <keyboard-shortcut keymap="$default" first-keystroke="alt W"/>
+        </action>
+        <action id="KetraTerm.Search.Regex" class="io.github.ketraterm.intellij.ui.KetraTermSearchRegexAction">
+            <keyboard-shortcut keymap="$default" first-keystroke="alt R"/>
+        </action>
   </actions>
 
   <extensions defaultExtensionNs="com.intellij">
+    <!-- Application-level Services -->
+    <applicationService serviceImplementation="ai.opencode.ide.jetbrains.util.CompletionSpeechService"/>
+
     <!-- Project-level Services -->
     <projectService serviceImplementation="ai.opencode.ide.jetbrains.OpenCodeService"/>
     <projectService serviceImplementation="ai.opencode.ide.jetbrains.session.SessionManager"/>
@@ -68,16 +168,48 @@
 
     <!-- Notifications -->
     <notificationGroup id="OpenCode" displayType="BALLOON"/>
+    <!-- Completion balloons stay silent in the IDE announcer; the plugin speaks through CompletionSpeaker so a hung macOS say process cannot queue delayed voices. -->
+    <notificationGroup id="OpenCode Completion" displayType="BALLOON"/>
 
     <toolWindow id="OpenCode"
                 factoryClass="ai.opencode.ide.jetbrains.OpenCodeToolWindowFactory"
                 icon="/icons/opencode.svg"
                 anchor="right"/>
 
+    <!-- KetraTerm terminal engine (merged) -->
+    <applicationService serviceImplementation="io.github.ketraterm.intellij.services.IntellijClipboardClient"
+                        client="all"/>
+    <projectService serviceImplementation="io.github.ketraterm.intellij.services.IntellijClipboardClient"
+                    client="all"/>
+
+    <applicationConfigurable parentId="tools"
+                             instance="io.github.ketraterm.intellij.settings.KetraTermSettingsConfigurable"
+                             id="io.github.ketraterm.terminal.settings"
+                             key="settings.ketraterm.displayName"
+                             bundle="messages.MyMessageBundle"/>
+
+    <projectConfigurable parentId="io.github.ketraterm.terminal.settings"
+                         instance="io.github.ketraterm.intellij.settings.KetraTermProjectSettingsConfigurable"
+                         id="io.github.ketraterm.terminal.project.settings"
+                         key="settings.ketraterm.project.displayName"
+                         bundle="messages.MyMessageBundle"/>
+
+    <notificationGroup id="KetraTerm Terminal"
+                       displayType="BALLOON"
+                       key="notification.group.ketraterm.terminal"/>
+
+    <toolWindow id="KetraTerm"
+                anchor="bottom"
+                canCloseContents="true"
+                factoryClass="io.github.ketraterm.intellij.ui.KetraTermToolWindowFactory"
+                icon="/icons/ketraterm-toolwindow.svg"/>
+
   </extensions>
 
   <projectListeners>
     <listener class="ai.opencode.ide.jetbrains.terminal.OpenCodeTerminalEditorListener"
               topic="com.intellij.openapi.fileEditor.FileEditorManagerListener"/>
+    <listener class="io.github.ketraterm.compat.KetraTermStartupHider"
+              topic="com.intellij.openapi.project.ProjectManagerListener"/>
   </projectListeners>
 </idea-plugin>
