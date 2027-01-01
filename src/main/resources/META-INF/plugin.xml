@@ -84,9 +84,7 @@
         </action>
 
         <action id="KetraTerm.Terminal.RequestSuggestions"
-                class="io.github.ketraterm.intellij.ui.KetraTermRequestSuggestionsAction">
-            <keyboard-shortcut keymap="$default" first-keystroke="control SPACE"/>
-        </action>
+                class="io.github.ketraterm.intellij.ui.KetraTermRequestSuggestionsAction"/>
 
         <action id="KetraTerm.Terminal.SelectAll"
                 class="io.github.ketraterm.intellij.ui.KetraTermSelectAllAction"/>
