@@ -1,6 +1,6 @@
 plugins {
     id("java")
-    id("org.jetbrains.kotlin.jvm") version "2.1.20"
+    id("org.jetbrains.kotlin.jvm") version "2.4.0"
     id("org.jetbrains.intellij.platform") version "2.10.2"
 }
 
@@ -29,6 +29,9 @@ dependencies {
     implementation("com.squareup.okhttp3:okhttp:4.12.0")
     implementation("com.squareup.okhttp3:okhttp-sse:4.12.0")
     implementation("com.google.code.gson:gson:2.11.0")
+
+    // Bundled KetraTerm terminal engine + IntelliJ integration (embedded into this plugin).
+    implementation(fileTree("libs/ketraterm") { include("*.jar") })
     
     testImplementation("junit:junit:4.13.2")
 }

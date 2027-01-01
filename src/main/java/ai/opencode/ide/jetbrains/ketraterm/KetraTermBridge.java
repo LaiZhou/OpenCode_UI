@@ -3,22 +3,27 @@ package ai.opencode.ide.jetbrains.ketraterm;
 import ai.opencode.ide.jetbrains.OpenCodeService;
 import ai.opencode.ide.jetbrains.terminal.OpenCodeTerminalFileEditorProvider;
 import ai.opencode.ide.jetbrains.terminal.OpenCodeTerminalVirtualFile;
-import ai.opencode.ide.jetbrains.util.OpenCodeWindowLayout;
 import com.intellij.ide.plugins.IdeaPluginDescriptor;
 import com.intellij.ide.plugins.PluginManagerCore;
 import com.intellij.openapi.application.ApplicationManager;
-import com.intellij.openapi.extensions.PluginId;
 import com.intellij.openapi.diagnostic.Logger;
+import com.intellij.openapi.extensions.PluginId;
 import com.intellij.openapi.fileEditor.FileEditorManager;
 import com.intellij.openapi.fileEditor.ex.FileEditorManagerEx;
 import com.intellij.openapi.project.Project;
 import com.intellij.openapi.ui.Messages;
 import com.intellij.openapi.wm.ToolWindow;
 import com.intellij.openapi.wm.ToolWindowManager;
+import com.intellij.openapi.wm.ex.ToolWindowManagerEx;
 import com.intellij.ui.content.Content;
 import com.intellij.ui.content.ContentManager;
 import com.intellij.ui.content.ContentManagerEvent;
 import com.intellij.ui.content.ContentManagerListener;
+import io.github.ketraterm.intellij.services.KetraTermProjectTerminalService;
+import io.github.ketraterm.session.TerminalStartupCommand;
+import io.github.ketraterm.workspace.TerminalProfile;
+import io.github.ketraterm.workspace.TerminalProfileKind;
+import io.github.ketraterm.workspace.TerminalShellEnvironment;
 
 import javax.swing.JComponent;
 import javax.swing.JLabel;
@@ -37,24 +42,16 @@ import java.util.concurrent.ConcurrentHashMap;
 /**
  * Runs the OpenCode TUI inside a KetraTerm terminal hosted in the EDITOR AREA.
  *
- * The KetraTerm tool window is only used to create and own the terminal session; the terminal
+ * The bundled KetraTerm engine is only used to create and own the terminal session; the terminal
  * pane component is re-parented into an {@link OpenCodeTerminalVirtualFile} editor tab, exactly
  * like the pre-KetraTerm embedded terminal. "Fullscreen" is therefore plain IDE behaviour
  * (hide all tool windows + editor fills the frame), so opening/closing any tool window is
  * handled by the platform itself and stays smooth.
- *
- * The KetraTerm API is accessed reflectively so the OpenCode UI plugin still works when
- * KetraTerm is not installed (falling back to the original embedded terminal path).
  */
 public final class KetraTermBridge {
     private static final Logger LOG = Logger.getInstance(KetraTermBridge.class);
     private static final String TOOL_WINDOW_ID = "KetraTerm";
-    private static final String SERVICE_CLASS = "io.github.ketraterm.intellij.services.KetraTermProjectTerminalService";
-    private static final String PROFILE_CLASS = "io.github.ketraterm.workspace.TerminalProfile";
-    private static final String PROFILE_KIND_CLASS = "io.github.ketraterm.workspace.TerminalProfileKind";
-    private static final String SHELL_ENV_CLASS = "io.github.ketraterm.workspace.TerminalShellEnvironment";
-    private static final String STARTUP_COMMAND_CLASS = "io.github.ketraterm.session.TerminalStartupCommand";
-    private static final String VERSION_ERROR = "KetraTerm 0.4+ (Kitty graphics) is required";
+    private static final String OPENCODE_TOOL_WINDOW_ID = "OpenCode";
 
     private static final Map<OpenCodeService, Session> SESSIONS = new ConcurrentHashMap<>();
 
@@ -63,7 +60,7 @@ public final class KetraTermBridge {
     private static final class Session {
         final OpenCodeService service;
         final Project project;
-        final Object terminalService;
+        final KetraTermProjectTerminalService terminalService;
         final ToolWindow toolWindow;
         final Content content;
         final JComponent paneComponent;
@@ -72,9 +69,9 @@ public final class KetraTermBridge {
         volatile boolean closing;
         volatile boolean detached;
 
-        Session(OpenCodeService service, Project project, Object terminalService, ToolWindow toolWindow,
-                Content content, JComponent paneComponent, OpenCodeTerminalVirtualFile editorFile,
-                ContentManagerListener closeListener) {
+        Session(OpenCodeService service, Project project, KetraTermProjectTerminalService terminalService,
+                ToolWindow toolWindow, Content content, JComponent paneComponent,
+                OpenCodeTerminalVirtualFile editorFile, ContentManagerListener closeListener) {
             this.service = service;
             this.project = project;
             this.terminalService = terminalService;
@@ -99,24 +96,13 @@ public final class KetraTermBridge {
         return Class.forName(className, false, KetraTermBridge.class.getClassLoader());
     }
 
-    /** True when KetraTerm is installed, the tool window exists, and the startup-command API is available. */
+    /** True when the bundled KetraTerm engine and its tool-window host are available. */
     public static boolean shouldUseKetraTerm(Project project) {
         if (project == null || project.isDisposed()) return false;
         if (System.getenv("OPENCODE_UI_DISABLE_KETRATERM") != null) return false;
         try {
             ToolWindow tw = ToolWindowManager.getInstance(project).getToolWindow(TOOL_WINDOW_ID);
-            if (tw == null) return false;
-            Class<?> serviceClass = ketraClass(SERVICE_CLASS);
-            Object service = project.getService(serviceClass);
-            if (service == null) return false;
-            // Require the 1.0.x profile + startup-command API (KetraTerm 0.4+ carries Kitty graphics).
-            Class<?> profileClass = ketraClass(PROFILE_CLASS);
-            Class<?> startupClass = ketraClass(STARTUP_COMMAND_CLASS);
-            serviceClass.getMethod("openProfileTab", ToolWindow.class, profileClass);
-            ketraClass(SHELL_ENV_CLASS);
-            ketraClass(PROFILE_KIND_CLASS);
-            startupClass.getConstructor(String.class);
-            return true;
+            return tw != null && project.getService(KetraTermProjectTerminalService.class) != null;
         } catch (Throwable t) {
             return false;
         }
@@ -185,8 +171,7 @@ public final class KetraTermBridge {
         try {
             ToolWindow tw = ToolWindowManager.getInstance(project).getToolWindow(TOOL_WINDOW_ID);
             if (tw == null) return false;
-            Class<?> serviceClass = ketraClass(SERVICE_CLASS);
-            Object terminalService = project.getService(serviceClass);
+            KetraTermProjectTerminalService terminalService = project.getService(KetraTermProjectTerminalService.class);
             if (terminalService == null) return false;
 
             Path wd = null;
@@ -203,35 +188,29 @@ public final class KetraTermBridge {
             Map<String, String> environment = new HashMap<>();
             environment.put("OPENTUI_IMAGE_PROTOCOL", "kitty");
 
-            Class<?> profileClass = ketraClass(PROFILE_CLASS);
-            Class<?> kindClass = ketraClass(PROFILE_KIND_CLASS);
-            Class<?> shellEnvClass = ketraClass(SHELL_ENV_CLASS);
-            Class<?> startupClass = ketraClass(STARTUP_COMMAND_CLASS);
-
-            Object kind = kindClass.getMethod("valueOf", String.class).invoke(null, "ZSH");
-            Object shellEnvCompanion = shellEnvClass.getField("Companion").get(null);
-            Object emptyShellEnv = shellEnvCompanion.getClass().getMethod("getEmpty").invoke(shellEnvCompanion);
-            Object startup = startupClass.getConstructor(String.class).newInstance("export OPENTUI_IMAGE_PROTOCOL=kitty; " + opencodeCommand);
-            Object profile = profileClass
-                    .getConstructor(String.class, String.class, List.class, Map.class, Path.class,
-                            kindClass, shellEnvClass, startupClass)
-                    .newInstance("opencode-" + port, "OpenCode", command, environment, wd, kind, emptyShellEnv, startup);
+            TerminalStartupCommand startup = new TerminalStartupCommand(
+                    "export OPENTUI_IMAGE_PROTOCOL=kitty; " + opencodeCommand);
+            TerminalProfile profile = new TerminalProfile(
+                    "opencode-" + port,
+                    "OpenCode",
+                    command,
+                    environment,
+                    wd,
+                    TerminalProfileKind.ZSH,
+                    TerminalShellEnvironment.Companion.getEmpty(),
+                    startup);
 
             clearSavedKetraTermTabs(project);
             clearExistingKetraTermTabs(tw);
-            Method openProfileTab = serviceClass.getMethod("openProfileTab", ToolWindow.class, profileClass);
-            Object result = null;
+            Content content;
             try {
-                result = openProfileTab.invoke(terminalService, tw, profile);
+                content = terminalService.openProfileTab(tw, profile);
             } catch (Throwable openError) {
                 LOG.debug("[OpenCode] openProfileTab before show failed: " + openError.getMessage());
-            }
-            if (!(result instanceof Content)) {
                 tw.show();
-                result = openProfileTab.invoke(terminalService, tw, profile);
+                content = terminalService.openProfileTab(tw, profile);
             }
-            if (!(result instanceof Content)) return false;
-            Content content = (Content) result;
+            if (content == null) return false;
             Component paneComponent = content.getComponent();
             if (!(paneComponent instanceof JComponent)) {
                 LOG.warn("[OpenCode] KetraTerm content is not a Swing component: " + paneComponent);
@@ -409,8 +388,7 @@ public final class KetraTermBridge {
     private static void hideOtherToolWindows(Project project) {
         if (project == null || project.isDisposed()) return;
         try {
-            com.intellij.openapi.wm.ex.ToolWindowManagerEx manager =
-                    com.intellij.openapi.wm.ex.ToolWindowManagerEx.Companion.getInstanceEx(project);
+            ToolWindowManagerEx manager = ToolWindowManagerEx.Companion.getInstanceEx(project);
             for (ToolWindow other : manager.getToolWindows()) {
                 String id = other.getId();
                 if (id == null || TOOL_WINDOW_ID.equals(id) || !other.isVisible()) continue;
@@ -436,7 +414,7 @@ public final class KetraTermBridge {
             if (tw == null) return;
             Object info = tw.getClass().getMethod("getWindowInfo").invoke(tw);
             info.getClass().getMethod("setShowStripeButton", boolean.class).invoke(info, visible);
-            Object manager = com.intellij.openapi.wm.ex.ToolWindowManagerEx.Companion.getInstanceEx(project);
+            Object manager = ToolWindowManagerEx.Companion.getInstanceEx(project);
             Method revalidate = null;
             for (Method method : manager.getClass().getMethods()) {
                 if ("revalidateStripeButtons$intellij_platform_ide_impl".equals(method.getName())
