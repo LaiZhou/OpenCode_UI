@@ -28,6 +28,9 @@
 
 本版本把 **KetraTerm** 终端引擎打包进 OpenCode UI，修复了在 PyCharm / JetBrains IDE 里运行 OpenCode TUI 时的多个长期问题：
 
+![OpenCode 终端内联显示图片](images/terminal-image.png)
+*示例：在 OpenCode 终端里直接内联显示图片 —— 由内置 KetraTerm 引擎通过 Kitty 图形协议渲染（PyCharm 内置终端无法显示）。*
+
 1. **终端里终于能显示图片了（最主要）。** PyCharm 内置终端无法渲染终端图形，OpenCode 输出的图片（截图、图表、`@image` 附件、内联图片回复）以前只会显示空白/占位框。合并后的 KetraTerm 引擎通过 **Kitty 图形协议**（`OPENTUI_IMAGE_PROTOCOL=kitty`）原生渲染终端图片，TUI 内的内联图片同样支持。
 2. **TUI 捕获鼠标时 `Cmd + 点击` / `Ctrl + 点击` 超链接可用。** OpenCode TUI 默认开启鼠标上报，点击会被 TUI 吞掉，链接永远打不开。现在带导航修饰键的点击会在鼠标上报之前处理，命中可解析链接即用浏览器打开。
 3. **终端支持 IME（中文 / 日文 / 韩文）输入**，包括候选词与组合输入预览。

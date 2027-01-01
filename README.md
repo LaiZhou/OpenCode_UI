@@ -28,6 +28,9 @@ A JetBrains IDE plugin that integrates [OpenCode](https://opencode.ai) — the o
 
 This build bundles the **KetraTerm** terminal engine into OpenCode UI and fixes several long-standing problems of running the OpenCode TUI inside PyCharm / JetBrains IDEs:
 
+![Inline image rendered inside the OpenCode terminal](images/terminal-image.png)
+*Example: an image displayed inline in the OpenCode terminal — the bundled KetraTerm engine renders it with the Kitty graphics protocol (PyCharm's built-in terminal cannot show this).*
+
 1. **Images can now be displayed in the terminal.** PyCharm's built-in terminal cannot render terminal graphics, so OpenCode's image output (screenshots, diagrams, `@image` attachments, inline image responses) used to show up as blank / placeholder boxes. The bundled KetraTerm engine renders them natively using the **Kitty graphics protocol** (`OPENTUI_IMAGE_PROTOCOL=kitty`), including inline images inside the TUI.
 2. **`Cmd + Click` / `Ctrl + Click` hyperlinks work while the TUI captures the mouse.** OpenCode's TUI enables terminal mouse reporting, so clicks were consumed by the TUI and links never opened. A navigation-modifier click on a resolvable link is now handled before mouse reporting and opens the link in the browser.
 3. **IME (Chinese / Japanese / Korean) input works** inside the terminal, including composition preview and candidate handling.
