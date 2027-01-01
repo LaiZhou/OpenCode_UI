@@ -249,7 +249,7 @@ public final class KetraTermBridge {
                     });
                 }
             };
-            OpenCodeTerminalVirtualFile editorFile = new OpenCodeTerminalVirtualFile("OpenCode");
+            OpenCodeTerminalVirtualFile editorFile = new OpenCodeTerminalVirtualFile("OpenCode(" + port + ")");
             Session session = new Session(service, project, terminalService, tw, content,
                     (JComponent) paneComponent, editorFile, listener);
             holder[0] = session;
