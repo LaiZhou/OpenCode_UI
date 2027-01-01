@@ -533,7 +533,10 @@ public final class KetraTermBridge {
     private static Component findDescendantByClassName(Component root, String name, int depth) {
         if (root == null || depth < 0) return null;
         String className = root.getClass().getName();
-        if (className.equals(name) || className.endsWith("." + name)) return root;
+        if (className.equals(name) || className.endsWith("." + name)
+                || ("SwingTerminal".equals(name) && className.endsWith("SwingTerminal"))) {
+            return root;
+        }
         if (root instanceof java.awt.Container) {
             for (Component child : ((java.awt.Container) root).getComponents()) {
                 Component found = findDescendantByClassName(child, name, depth - 1);
