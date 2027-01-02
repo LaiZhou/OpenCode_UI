@@ -136,6 +136,7 @@ public class OpenCodeTabLabelAlignerTest {
         final JComponent label;
         Icon icon;
         final boolean propagateIconToLabel;
+        final java.beans.PropertyChangeSupport changeSupport = new java.beans.PropertyChangeSupport(this);
         int setIconCalls;
 
         FakeTabInfo(Object file, JComponent label, Icon icon, boolean propagateIconToLabel) {
@@ -145,17 +146,23 @@ public class OpenCodeTabLabelAlignerTest {
             this.propagateIconToLabel = propagateIconToLabel;
         }
 
+        public java.beans.PropertyChangeSupport getChangeSupport() {
+            return changeSupport;
+        }
+
         public Icon getIcon() {
             return icon;
         }
 
         public void setIcon(Icon icon) {
+            Icon old = this.icon;
+            if (java.util.Objects.equals(old, icon)) return;
             setIconCalls++;
-            if (this.icon == icon) return;
             this.icon = icon;
             if (propagateIconToLabel && label instanceof IconFakeTabLabel) {
                 ((IconFakeTabLabel) label).setIcon(icon);
             }
+            changeSupport.firePropertyChange("icon", old, icon);
         }
     }
 
@@ -676,47 +683,56 @@ public class OpenCodeTabLabelAlignerTest {
     }
 
     @Test
-    public void repeatedEmptyIconRestorationDisablesIconClearingAndNewLabelResets()
-            throws Exception {
+    public void repeatedEmptyIconRestorationIsClearedEveryTime() throws Exception {
         final Object file = "OpenCode(4097)";
         final FakeEditorTabs tabs = new FakeEditorTabs();
-        final IconFakeTabLabel oldLabel =
+        final IconFakeTabLabel label =
                 new IconFakeTabLabel(true, new LayeredIcon(EmptyIcon.ICON_16));
-        tabs.putLabelWithIcon(file, oldLabel, EmptyIcon.ICON_16, true);
-        final FakeTabInfo oldInfo = tabs.infos.get(file);
+        tabs.putLabelWithIcon(file, label, EmptyIcon.ICON_16, true);
+        final FakeTabInfo info = tabs.infos.get(file);
         final List<String> logs = new ArrayList<>();
         final OpenCodeTabLabelAligner aligner = new OpenCodeTabLabelAligner(logs::add);
 
         onEdt(() -> aligner.sync(Collections.singletonList(file), Collections.singletonList(tabs)));
         flushEdt();
         onEdt(() -> {
-            assertNull(oldInfo.getIcon());
-            assertNull(oldLabel.labelComponent.getIcon());
-            assertEquals(1, oldInfo.setIconCalls);
+            assertNull(info.getIcon());
+            assertNull(label.labelComponent.getIcon());
+            assertEquals(1, info.setIconCalls);
         });
 
-        // Platform restores EmptyIcon repeatedly: initial clear + two more clears, then cap.
-        for (int i = 0; i < 3; i++) {
-            final int expectedInfoSetsBefore = oldInfo.setIconCalls;
+        // Platform legitimately recomputes EmptyIcon again and again (5+ times); every recurrence
+        // must be cleared idempotently and never permanently disable icon clearing.
+        for (int i = 0; i < 5; i++) {
+            final int expectedInfoSetsBefore = info.setIconCalls;
+            final int expectedVerificationRunsBefore = aligner.verificationRuns();
             onEdt(() -> {
-                oldInfo.setIcon(EmptyIcon.ICON_16);
-                assertEquals(expectedInfoSetsBefore + 1, oldInfo.setIconCalls);
-                fireComponent(tabs, ComponentEvent.COMPONENT_RESIZED);
+                info.icon = EmptyIcon.ICON_16;
+                label.setIcon(new LayeredIcon(EmptyIcon.ICON_16));
+                info.changeSupport.firePropertyChange("icon", null, EmptyIcon.ICON_16);
+                // Property change callback only schedules a coalesced EDT task.
+                assertEquals(expectedVerificationRunsBefore, aligner.verificationRuns());
+                assertNotNull(label.labelComponent.getIcon());
             });
             flushEdt();
+            onEdt(() -> {
+                assertNull(info.getIcon());
+                assertNull(label.labelComponent.getIcon());
+                assertEquals(expectedInfoSetsBefore + 1, info.setIconCalls);
+                assertEquals(expectedVerificationRunsBefore + 1, aligner.verificationRuns());
+                assertFalse(logs.stream().anyMatch(s -> s.contains("icon clearing disabled")));
+            });
         }
-        onEdt(() -> {
-            assertTrue(logs.stream().anyMatch(s -> s.contains("icon clearing disabled for this label")));
-            // The third reset hits the cap: old icon remains, but no further writes are attempted.
-            assertSame(EmptyIcon.ICON_16, oldInfo.getIcon());
-            assertNotNull(oldLabel.labelComponent.getIcon());
-            assertEquals(6, oldInfo.setIconCalls);
-            fireComponent(tabs, ComponentEvent.COMPONENT_SHOWN);
-        });
+        // No further pending verification runs after our own clear (self icon events suppressed).
+        final int runsAfterClears = aligner.verificationRuns();
         flushEdt();
-        onEdt(() -> assertEquals(6, oldInfo.setIconCalls));
+        onEdt(() -> {
+            assertEquals(runsAfterClears, aligner.verificationRuns());
+            assertNull(info.getIcon());
+            assertNull(label.labelComponent.getIcon());
+        });
 
-        // Label rebuild resets the icon counter and clears the new label normally.
+        // Label/TabInfo rebuild is also handled.
         final IconFakeTabLabel newLabel =
                 new IconFakeTabLabel(true, new LayeredIcon(EmptyIcon.ICON_16));
         onEdt(() -> {
@@ -730,6 +746,71 @@ public class OpenCodeTabLabelAlignerTest {
             assertNull(newLabel.labelComponent.getIcon());
             assertEquals(1, newInfo.setIconCalls);
             assertTrue(newLabel.leftAligned);
+        });
+    }
+
+    @Test
+    public void iconPropertyChangeSchedulesCoalescedVerificationAndDisposeStopsIt()
+            throws Exception {
+        final Object file = "OpenCode(4097)";
+        final FakeEditorTabs tabs = new FakeEditorTabs();
+        final IconFakeTabLabel label =
+                new IconFakeTabLabel(true, new LayeredIcon(EmptyIcon.ICON_16));
+        tabs.putLabelWithIcon(file, label, EmptyIcon.ICON_16, true);
+        final FakeTabInfo info = tabs.infos.get(file);
+        final OpenCodeTabLabelAligner aligner = new OpenCodeTabLabelAligner();
+
+        onEdt(() -> aligner.sync(Collections.singletonList(file), Collections.singletonList(tabs)));
+        flushEdt();
+        onEdt(() -> {
+            assertNull(info.getIcon());
+            assertNull(label.labelComponent.getIcon());
+            assertEquals(1, info.changeSupport.getPropertyChangeListeners("icon").length);
+            assertEquals(1, aligner.verificationRuns());
+        });
+
+        // Multiple platform icon writes before the EDT task runs coalesce into one verification.
+        onEdt(() -> {
+            label.setIcon(new LayeredIcon(EmptyIcon.ICON_16));
+            info.icon = EmptyIcon.ICON_16;
+            info.changeSupport.firePropertyChange("icon", null, EmptyIcon.ICON_16);
+            info.icon = EmptyIcon.ICON_16;
+            info.changeSupport.firePropertyChange("icon", null, EmptyIcon.ICON_16);
+            assertEquals(1, aligner.verificationRuns());
+            // Callback did not clear synchronously.
+            assertNotNull(label.labelComponent.getIcon());
+        });
+        flushEdt();
+        onEdt(() -> {
+            assertEquals(2, aligner.verificationRuns());
+            info.icon = null;
+            label.setIcon(null);
+            // Now restore EmptyIcon to test next-cycle event scheduling after a real clear.
+            info.icon = EmptyIcon.ICON_16;
+            label.setIcon(new LayeredIcon(EmptyIcon.ICON_16));
+            info.changeSupport.firePropertyChange("icon", null, EmptyIcon.ICON_16);
+        });
+        flushEdt();
+        onEdt(() -> {
+            assertEquals(3, aligner.verificationRuns());
+            assertNull(info.getIcon());
+            assertNull(label.labelComponent.getIcon());
+
+            // Dispose/close removes the TabInfo icon listener and invalidates pending work.
+            aligner.sync(Collections.emptyList(), Collections.emptyList());
+            assertEquals(0, info.changeSupport.getPropertyChangeListeners("icon").length);
+        });
+
+        final int runsAfterDispose = aligner.verificationRuns();
+        onEdt(() -> {
+            info.icon = EmptyIcon.ICON_16;
+            info.changeSupport.firePropertyChange("icon", null, EmptyIcon.ICON_16);
+        });
+        flushEdt();
+        onEdt(() -> {
+            assertEquals("removed TabInfo listener must not schedule verification",
+                    runsAfterDispose, aligner.verificationRuns());
+            assertSame(EmptyIcon.ICON_16, info.getIcon());
         });
     }
 }

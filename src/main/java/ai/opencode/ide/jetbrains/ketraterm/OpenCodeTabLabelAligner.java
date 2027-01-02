@@ -7,6 +7,9 @@ import java.awt.event.ComponentEvent;
 import java.awt.event.ComponentListener;
 import java.awt.event.HierarchyEvent;
 import java.awt.event.HierarchyListener;
+import java.beans.PropertyChangeEvent;
+import java.beans.PropertyChangeListener;
+import java.beans.PropertyChangeSupport;
 import java.lang.reflect.Field;
 import java.lang.reflect.Method;
 import java.util.ArrayList;
@@ -44,9 +47,9 @@ import javax.swing.SwingUtilities;
  */
 final class OpenCodeTabLabelAligner {
     private static final int MAX_CORRECTIONS_PER_LABEL = 3;
-    private static final int MAX_ICON_CLEARS_PER_LABEL = 3;
     private static final String EMPTY_ICON_CLASS = "com.intellij.util.ui.EmptyIcon";
     private static final String LAYERED_ICON_CLASS = "com.intellij.ui.LayeredIcon";
+    private static final String ICON_PROPERTY_NAME = "icon";
 
     private static final class TargetKey {
         final Object file;
@@ -77,10 +80,11 @@ final class OpenCodeTabLabelAligner {
         JComponent currentLabel;
         JComponent disabledLabel;
         int corrections;
-        JComponent iconDisabledLabel;
-        int iconClears;
         boolean readFailureLogged;
         boolean writeFailureLogged;
+        Object currentInfo;
+        PropertyChangeSupport currentInfoSupport;
+        PropertyChangeListener infoIconListener;
 
         TargetState(Object file, JComponent tabs) {
             this.file = file;
@@ -101,6 +105,7 @@ final class OpenCodeTabLabelAligner {
     private List<JComponent> currentTabs = Collections.emptyList();
     private long generation;
     private boolean verificationScheduled;
+    private boolean suppressInfoIconEvents;
     private int verificationRuns;
     private final Consumer<String> log;
 
@@ -179,6 +184,7 @@ final class OpenCodeTabLabelAligner {
         for (TargetState state : states) {
             detachLabel(state.currentLabel);
             state.currentLabel = null;
+            detachInfoListener(state);
         }
         labelListeners.clear();
         labelRefCounts.clear();
@@ -326,6 +332,59 @@ final class OpenCodeTabLabelAligner {
         detachLabel(state.currentLabel);
         state.currentLabel = null;
         state.disabledLabel = null;
+        detachInfoListener(state);
+    }
+
+    private void updateInfoListener(TargetState state, Object info) {
+        if (state.currentInfo == info) {
+            if (info != null && state.infoIconListener == null) {
+                attachInfoListener(state, info);
+            }
+            return;
+        }
+        detachInfoListener(state);
+        state.currentInfo = info;
+        if (info != null) {
+            attachInfoListener(state, info);
+        }
+    }
+
+    private void attachInfoListener(TargetState state, Object info) {
+        if (info == null || state.infoIconListener != null) return;
+        Object supportObject = invokeCompatible(info, "getChangeSupport");
+        if (!(supportObject instanceof PropertyChangeSupport)) return;
+        final PropertyChangeSupport support = (PropertyChangeSupport) supportObject;
+        final PropertyChangeListener listener = event -> {
+            if (event == null || !ICON_PROPERTY_NAME.equals(event.getPropertyName())) return;
+            onInfoIconPropertyChanged();
+        };
+        try {
+            support.addPropertyChangeListener(ICON_PROPERTY_NAME, listener);
+            state.currentInfoSupport = support;
+            state.infoIconListener = listener;
+        } catch (Throwable ignored) {
+            // TabInfo change support may be unavailable in some platform versions; silent fallback.
+        }
+    }
+
+    private void detachInfoListener(TargetState state) {
+        if (state == null) return;
+        PropertyChangeSupport support = state.currentInfoSupport;
+        PropertyChangeListener listener = state.infoIconListener;
+        state.currentInfoSupport = null;
+        state.infoIconListener = null;
+        state.currentInfo = null;
+        if (support == null || listener == null) return;
+        try {
+            support.removePropertyChangeListener(ICON_PROPERTY_NAME, listener);
+        } catch (Throwable ignored) {
+            // TabInfo may already be disposed.
+        }
+    }
+
+    private synchronized void onInfoIconPropertyChanged() {
+        if (suppressInfoIconEvents) return;
+        scheduleVerification();
     }
 
     /**
@@ -357,6 +416,7 @@ final class OpenCodeTabLabelAligner {
             }
             Object info = findInfo(state.tabs, state.file);
             JComponent label = labelFromInfo(state.tabs, info);
+            updateInfoListener(state, info);
             if (state.disabledLabel != null && label != state.disabledLabel) {
                 state.disabledLabel = null;
                 state.corrections = 0;
@@ -364,19 +424,12 @@ final class OpenCodeTabLabelAligner {
                 state.writeFailureLogged = false;
                 log("new OpenCode tab label resets alignment counters");
             }
-            if (state.iconDisabledLabel != null && label != state.iconDisabledLabel) {
-                state.iconDisabledLabel = null;
-                state.iconClears = 0;
-                log("new OpenCode tab label resets icon placeholder counters");
-            }
             if (label != state.currentLabel) {
                 detachLabel(state.currentLabel);
                 state.currentLabel = label;
                 state.corrections = 0;
                 state.readFailureLogged = false;
                 state.writeFailureLogged = false;
-                state.iconDisabledLabel = null;
-                state.iconClears = 0;
                 if (label != null && label != state.disabledLabel) {
                     attachLabel(label, state);
                 }
@@ -385,19 +438,14 @@ final class OpenCodeTabLabelAligner {
                 attachLabel(label, state);
             }
             if (label == null) continue;
-            tryClearEmptyIconPlaceholder(state, info, label);
+            tryClearEmptyIconPlaceholder(info, label);
             if (label == state.disabledLabel) continue;
             enforceOnEdt(state, label);
         }
     }
 
-    private void tryClearEmptyIconPlaceholder(TargetState state, Object info, JComponent label) {
+    private void tryClearEmptyIconPlaceholder(Object info, JComponent label) {
         if (label == null) return;
-        if (state.iconDisabledLabel != null && label != state.iconDisabledLabel) {
-            state.iconDisabledLabel = null;
-            state.iconClears = 0;
-        }
-        if (label == state.iconDisabledLabel) return;
 
         Icon infoIcon = getInfoIcon(info);
         Icon labelIcon = getLabelDisplayedIcon(label);
@@ -417,20 +465,18 @@ final class OpenCodeTabLabelAligner {
             return;
         }
 
-        state.iconClears++;
-        if (state.iconClears > MAX_ICON_CLEARS_PER_LABEL) {
-            state.iconDisabledLabel = label;
-            log("OpenCode tab label empty icon placeholder was repeatedly restored; icon clearing disabled for this label");
-            return;
-        }
-
         boolean changed = false;
         if (infoPlaceholder) {
             // Clear the OpenCode tab's own TabInfo icon first. Platform tabs property listener
             // updates this TabLabel's icon synchronously; re-read before falling back below.
-            if (invokeSetterWithArg(info, "setIcon", null)) {
-                changed = true;
-                labelIcon = getLabelDisplayedIcon(label);
+            suppressInfoIconEvents = true;
+            try {
+                if (invokeSetterWithArg(info, "setIcon", null)) {
+                    changed = true;
+                    labelIcon = getLabelDisplayedIcon(label);
+                }
+            } finally {
+                suppressInfoIconEvents = false;
             }
         }
         if (isEmptyPlaceholderIcon(labelIcon)) {
