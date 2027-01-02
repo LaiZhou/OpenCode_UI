@@ -111,8 +111,15 @@ public class KetraTermBridgeScrollbarTest {
         }
     }
 
+    private static void assertScrollbarRemoved(java.awt.Container paneComponent, JScrollBar scrollBar) {
+        assertNull("EAST scrollbar must be detached from the pane tree", scrollBar.getParent());
+        assertEquals("pane keeps only the CENTER terminal area", 1, paneComponent.getComponentCount());
+        assertEquals(paneComponent, paneComponent.getComponent(0).getParent());
+        assertFalse(java.util.Arrays.asList(paneComponent.getComponents()).contains(scrollBar));
+    }
+
     @Test
-    public void delayedMountHidesEastScrollbarBeforeLayoutAndKeepsModel() throws Exception {
+    public void delayedMountRemovesEastScrollbarBeforeLayoutAndKeepsModel() throws Exception {
         final PaneFixture f = new PaneFixture();
         f.addStartingPlaceholder();
         final KetraTermBridge.EmbeddedScrollbarHandler handler =
@@ -130,9 +137,8 @@ public class KetraTermBridgeScrollbarTest {
 
             assertTrue(handler.isResolved());
             assertFalse(handler.isListening());
+            assertScrollbarRemoved(f.paneComponent, f.scrollBar);
             assertFalse(f.scrollBar.isVisible());
-            assertEquals("scrollbar stays in the component tree", 2, f.paneComponent.getComponentCount());
-            assertEquals(f.container, f.scrollBar.getParent().getParent());
             assertEquals(f.paneComponent, handler.getMountedPane());
             assertEquals(f.scrollBar, handler.getTargetScrollbar());
         });
@@ -149,7 +155,8 @@ public class KetraTermBridgeScrollbarTest {
             assertTrue(handler.start(null));
             assertTrue(handler.isResolved());
             assertFalse(handler.isListening());
-            assertFalse(f.scrollBar.isVisible());
+            assertScrollbarRemoved(f.paneComponent, f.scrollBar);
+            assertEquals(f.scrollBar, handler.getTargetScrollbar());
         });
     }
 
@@ -167,14 +174,14 @@ public class KetraTermBridgeScrollbarTest {
             f.container.removeAll();
             f.container.add(f.paneComponent, BorderLayout.CENTER);
             assertTrue(handler.isResolved());
-            assertFalse(f.scrollBar.isVisible());
+            assertScrollbarRemoved(f.paneComponent, f.scrollBar);
 
             // Re-entering after resolution and detach/reattach of the same pane is a no-op.
             assertTrue(handler.start(null));
             f.container.remove(f.paneComponent);
             f.container.add(f.paneComponent, BorderLayout.CENTER);
             assertTrue(handler.isResolved());
-            assertFalse(f.scrollBar.isVisible());
+            assertScrollbarRemoved(f.paneComponent, f.scrollBar);
             assertEquals(f.paneComponent, handler.getMountedPane());
         });
     }
@@ -207,41 +214,46 @@ public class KetraTermBridgeScrollbarTest {
             f.container.removeAll();
             f.container.add(f.paneComponent, BorderLayout.CENTER);
             assertFalse(handler.isResolved());
+            assertSame(f.paneComponent, f.scrollBar.getParent());
             assertTrue(f.scrollBar.isVisible());
+            assertEquals(2, f.paneComponent.getComponentCount());
         });
     }
 
     @Test
-    public void lateStartupPlaceholderDoesNotAbortWatcherAndPaneMountsHiddenBeforeFirstLayout()
+    public void lateStartupPlaceholderDoesNotAbortWatcherAndPaneMountsWithoutEastBeforeFirstLayout()
             throws Exception {
         final PaneFixture f = new PaneFixture();
         // Container starts empty (handler armed before placeholder is added asynchronously).
         final FakeContent content = new FakeContent("OpenCode");
         final KetraTermBridge.EmbeddedScrollbarHandler handler =
                 new KetraTermBridge.EmbeddedScrollbarHandler(f.service, f.container, content, message -> {});
-        final boolean[] firstLayoutSawHidden = new boolean[1];
+        final boolean[] firstLayoutSawRemoved = new boolean[1];
         final boolean[] layoutSeen = new boolean[1];
         final javax.swing.BoundedRangeModel rangeModel = f.scrollBar.getModel();
         rangeModel.setMaximum(500);
         rangeModel.setExtent(40);
         rangeModel.setValue(120);
 
+        final JPanel center = new JPanel();
         final JPanel paneComponent = new JPanel(new BorderLayout()) {
             @Override
             public void doLayout() {
                 if (!layoutSeen[0]) {
                     layoutSeen[0] = true;
-                    firstLayoutSawHidden[0] = !f.scrollBar.isVisible();
+                    firstLayoutSawRemoved[0] = f.scrollBar.getParent() == null
+                            && ((BorderLayout) getLayout()).getLayoutComponent(BorderLayout.EAST) == null;
                 }
                 super.doLayout();
             }
         };
-        paneComponent.add(new JPanel(), BorderLayout.CENTER);
+        paneComponent.add(center, BorderLayout.CENTER);
         paneComponent.add(f.scrollBar, BorderLayout.EAST);
         final FakePane pane = new FakePane(paneComponent, new FakeTab());
         f.service.map(paneComponent, pane);
 
         onEdt(() -> {
+            assertSame(paneComponent, f.scrollBar.getParent());
             assertFalse(handler.start(null));
             assertTrue(handler.isListening());
 
@@ -254,6 +266,7 @@ public class KetraTermBridgeScrollbarTest {
             assertFalse(handler.isResolved());
             assertFalse(handler.isReleased());
             assertTrue(handler.isListening());
+            assertSame(paneComponent, f.scrollBar.getParent());
             assertTrue(f.scrollBar.isVisible());
 
             // Real KetraTerm pane replaces the placeholder asynchronously.
@@ -263,18 +276,56 @@ public class KetraTermBridgeScrollbarTest {
             assertTrue(handler.isResolved());
             assertFalse(handler.isListening());
             assertFalse(handler.isReleased());
-            assertFalse(f.scrollBar.isVisible());
+            assertScrollbarRemoved(paneComponent, f.scrollBar);
             assertSame(rangeModel, f.scrollBar.getModel());
             assertEquals(500, f.scrollBar.getModel().getMaximum());
             assertEquals(120, f.scrollBar.getModel().getValue());
+            assertNull(((BorderLayout) paneComponent.getLayout()).getLayoutComponent(BorderLayout.EAST));
 
-            // First layout already observes the hidden EAST scrollbar (state set before layout).
+            // First layout already observes no EAST slot; CENTER takes the full width.
             assertFalse(layoutSeen[0]);
             paneComponent.setSize(300, 200);
             paneComponent.doLayout();
             assertTrue(layoutSeen[0]);
-            assertTrue("scrollbar must be hidden before the pane's first layout", firstLayoutSawHidden[0]);
-            assertEquals(2, paneComponent.getComponentCount());
+            assertTrue("EAST scrollbar must be removed before the pane's first layout",
+                    firstLayoutSawRemoved[0]);
+            assertNull(f.scrollBar.getParent());
+            assertEquals(300, center.getWidth());
+            assertEquals(1, paneComponent.getComponentCount());
+        });
+    }
+
+    @Test
+    public void removedEastScrollbarStaysOutOfLayoutWhenViewportPublishSetsVisibleAgain()
+            throws Exception {
+        final PaneFixture f = new PaneFixture();
+        final JPanel center = new JPanel();
+        f.paneComponent.removeAll();
+        f.paneComponent.add(center, BorderLayout.CENTER);
+        f.paneComponent.add(f.scrollBar, BorderLayout.EAST);
+        f.service.map(f.paneComponent, f.pane);
+        f.container.add(f.paneComponent, BorderLayout.CENTER);
+        final KetraTermBridge.EmbeddedScrollbarHandler handler =
+                new KetraTermBridge.EmbeddedScrollbarHandler(f.service, f.container, message -> {});
+
+        onEdt(() -> {
+            assertTrue(handler.start(null));
+            assertScrollbarRemoved(f.paneComponent, f.scrollBar);
+
+            // Emulate SwingScrollbarAdapter.publish(): unconditionally flips isVisible back to true
+            // and revalidates/re-lays out the pane. A detached scrollbar cannot re-occupy EAST.
+            f.scrollBar.setVisible(true);
+            assertTrue(f.scrollBar.isVisible());
+            f.paneComponent.revalidate();
+            f.paneComponent.setSize(300, 200);
+            f.paneComponent.doLayout();
+
+            assertScrollbarRemoved(f.paneComponent, f.scrollBar);
+            assertNull(((BorderLayout) f.paneComponent.getLayout())
+                    .getLayoutComponent(BorderLayout.EAST));
+            assertEquals(300, center.getWidth());
+            assertEquals(200, center.getHeight());
+            assertSame(f.scrollBar, handler.getTargetScrollbar());
         });
     }
 
@@ -291,11 +342,13 @@ public class KetraTermBridgeScrollbarTest {
             assertTrue(handler.isListening());
             assertFalse(handler.isReleased());
             assertFalse(handler.isResolved());
+            assertSame(f.paneComponent, f.scrollBar.getParent());
             assertTrue(f.scrollBar.isVisible());
 
             handler.release();
             assertFalse(handler.isListening());
             assertTrue(handler.isReleased());
+            assertSame(f.paneComponent, f.scrollBar.getParent());
         });
     }
 
@@ -320,6 +373,7 @@ public class KetraTermBridgeScrollbarTest {
             assertFalse(handler.isResolved());
             assertTrue(handler.isReleased());
             assertFalse(handler.isListening());
+            assertSame(wrongPane, plainBar.getParent());
             assertTrue(plainBar.isVisible());
         });
     }
@@ -342,6 +396,7 @@ public class KetraTermBridgeScrollbarTest {
             f.container.add(f.paneComponent, BorderLayout.CENTER);
             assertFalse(handler.isResolved());
             assertTrue(handler.isReleased());
+            assertSame(f.paneComponent, f.scrollBar.getParent());
             assertTrue(f.scrollBar.isVisible());
         });
     }
@@ -361,6 +416,7 @@ public class KetraTermBridgeScrollbarTest {
             f.container.removeAll();
             f.container.add(f.paneComponent, BorderLayout.CENTER);
             assertFalse(handler.isResolved());
+            assertSame(f.paneComponent, f.scrollBar.getParent());
             assertTrue(f.scrollBar.isVisible());
         });
     }
@@ -382,6 +438,7 @@ public class KetraTermBridgeScrollbarTest {
             f.container.removeAll();
             f.container.add(f.paneComponent, BorderLayout.CENTER);
             assertFalse(handler.isResolved());
+            assertSame(f.paneComponent, f.scrollBar.getParent());
             assertTrue(f.scrollBar.isVisible());
         });
     }
@@ -398,6 +455,7 @@ public class KetraTermBridgeScrollbarTest {
             handler.start(null);
             // An ordinary KetraTerm pane mounted in its own container is outside this one-shot watch.
             ordinary.container.add(ordinary.paneComponent, BorderLayout.CENTER);
+            assertSame(ordinary.paneComponent, ordinary.scrollBar.getParent());
             assertTrue(ordinary.scrollBar.isVisible());
             assertFalse(handler.isResolved());
             assertNull(handler.getTargetScrollbar());
@@ -408,6 +466,7 @@ public class KetraTermBridgeScrollbarTest {
             wrapper.add(watched.paneComponent, BorderLayout.CENTER);
             watched.container.add(wrapper, BorderLayout.CENTER);
             assertFalse(handler.isResolved());
+            assertSame(watched.paneComponent, watched.scrollBar.getParent());
             assertTrue(watched.scrollBar.isVisible());
             assertNotNull(ordinary.container.getComponent(0));
         });
