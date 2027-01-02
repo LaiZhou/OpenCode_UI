@@ -5,7 +5,7 @@ plugins {
 }
 
 group = "ai.opencode"
-version = "1.1.21"
+version = "1.1.22"
 
 repositories {
     mavenCentral()
@@ -50,6 +50,13 @@ intellijPlatform {
         }
 
         changeNotes = """
+            <h2>1.1.22</h2>
+            <ul>
+                <li>Fix: OpenCode editor tab label is now reliably left-aligned. The empty icon placeholder is removed and stays removed when the IDE refreshes file icons in the background (no longer falls back to the right after several refreshes).</li>
+                <li>Fix: toggling the Project/Notifications tool windows no longer flashes blank/background frames in the OpenCode terminal. Viewport resizes are coalesced and the previous alternate-screen frame is held (with right-edge background extension) until the new grid's content is ready.</li>
+                <li>Fix: the terminal scrollbar is detached structurally, the full-bleed lease lifecycle is more reliable, and OpenCode tab title, tab visibility and alternate-screen padding issues are resolved.</li>
+                <li>Fix: URL hyperlink activation stays valid across frequent frame updates.</li>
+            </ul>
             <h2>1.1.21</h2>
             <ul>
                 <li>Fix: completion voice is now reliable on macOS and shared across all open projects. A hung <code>say</code> process is killed and retried once, and only the latest pending phrase is kept, so voice no longer disappears or plays in a delayed burst when macOS <code>say</code> wedges.</li>
