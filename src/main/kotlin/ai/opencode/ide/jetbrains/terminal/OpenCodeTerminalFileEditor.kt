@@ -38,43 +38,12 @@ class OpenCodeTerminalFileEditor(
 
     init {
         logger.debug("Created OpenCode terminal editor for: ${virtualFile.name} (widget=${if(terminalWidget!=null) "present" else "null"})")
-        embeddedComponent?.let { installScrollbarHiding(it) }
     }
 
-    /**
-     * KetraTerm mounts a 14px JBScrollBar on the east edge of its pane; the previous tool-window
-     * bridge detached it for a full-bleed terminal. Re-apply the same treatment here (the pane is
-     * built asynchronously, so watch container additions and sweep descendants).
-     */
-    private fun installScrollbarHiding(root: java.awt.Component) {
-        sweepScrollbars(root)
-        if (root is java.awt.Container) {
-            root.addContainerListener(
-                object : java.awt.event.ContainerAdapter() {
-                    override fun componentAdded(e: java.awt.event.ContainerEvent) {
-                        installScrollbarHiding(e.child)
-                    }
-                },
-            )
-            for (child in root.components) {
-                installScrollbarHiding(child)
-            }
-        }
-    }
-
-    private fun sweepScrollbars(component: java.awt.Component) {
-        if (component.javaClass.name.endsWith("JBScrollBar") || component.javaClass.name.endsWith(".JScrollBar")) {
-            try {
-                component.isVisible = false
-                component.parent?.remove(component)
-                component.parent?.revalidate()
-                component.parent?.repaint()
-            } catch (_: Throwable) {
-                // Best effort.
-            }
-            return
-        }
-    }
+    // The embedded KetraTerm EAST scrollbar is hidden once by KetraTermBridge when the real
+    // terminal pane is mounted into its fixed content container. The editor itself must not
+    // watch the component tree: scrollbar state belongs to the session pane, not to this
+    // FileEditor instance (which is recreated on tab moves/splits).
 
     private val embeddedWrapper: JComponent? by lazy {
         embeddedComponent?.let { content ->

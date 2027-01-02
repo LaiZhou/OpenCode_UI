@@ -37,6 +37,12 @@ dependencies {
 }
 
 intellijPlatform {
+    // Fully disable searchable options: disabling only the buildSearchableOptions
+    // task leaves prepareJarSearchableOptions/jarSearchableOptions enabled with a
+    // missing input directory after `clean`. The candidate ZIP must not carry the
+    // legacy searchableOptions jar.
+    buildSearchableOptions = false
+
     pluginConfiguration {
         ideaVersion {
             sinceBuild = "242"
