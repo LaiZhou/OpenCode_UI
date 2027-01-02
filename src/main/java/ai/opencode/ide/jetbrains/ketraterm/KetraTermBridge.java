@@ -696,22 +696,6 @@ public final class KetraTermBridge {
         });
     }
 
-    /**
-     * Requests a controlled ChromeTracker re-evaluation (theme/compact-tab appearance changes).
-     * FullBleedEngine lease recomputation stays inside the tracker; callers never write
-     * EditorTabs border/showBorder directly.
-     */
-    public static void scheduleChromeReevaluation() {
-        for (ChromeTracker tracker : CHROME_TRACKERS.values()) {
-            if (tracker == null || tracker.isDisposed()) continue;
-            try {
-                tracker.scheduleEvaluate();
-            } catch (Throwable t) {
-                LOG.debug("[OpenCode] Could not schedule chrome re-evaluation: " + t.getMessage());
-            }
-        }
-    }
-
     private static List<FullBleedEngine.Group> collectChromeGroups(Project project) {
         List<FullBleedEngine.Group> out = new ArrayList<>();
         try {
@@ -758,40 +742,6 @@ public final class KetraTermBridge {
         return out;
     }
 
-    private static List<Object> collectOpenCodeFilesForProject(Project project) {
-        List<Object> out = new ArrayList<>();
-        if (project == null) return out;
-        for (Session session : SESSIONS.values()) {
-            if (session != null && session.project == project && session.editorFile != null) {
-                if (!out.contains(session.editorFile)) out.add(session.editorFile);
-            }
-        }
-        try {
-            VirtualFile[] open = FileEditorManager.getInstance(project).getOpenFiles();
-            if (open != null) {
-                for (VirtualFile file : open) {
-                    if (file instanceof OpenCodeTerminalVirtualFile && !out.contains(file)) {
-                        out.add(file);
-                    }
-                }
-            }
-        } catch (Throwable t) {
-            LOG.debug("[OpenCode] Could not list OpenCode editor files: " + t.getMessage());
-        }
-        return out;
-    }
-
-    private static List<JComponent> collectTabsComponents(List<FullBleedEngine.Group> groups) {
-        List<JComponent> out = new ArrayList<>();
-        if (groups == null) return out;
-        for (FullBleedEngine.Group group : groups) {
-            if (group != null && group.tabs != null && !out.contains(group.tabs)) {
-                out.add(group.tabs);
-            }
-        }
-        return out;
-    }
-
     private static JComponent editorTabsFor(EditorWindow window) {
         try {
             Object tabbedPane = invokeCompatible(window, "getTabbedPane");
@@ -834,8 +784,6 @@ public final class KetraTermBridge {
         private final FullBleedEngine engine =
                 new FullBleedEngine(FullBleedEngine::createPlatformNoopBorderPainter,
                         message -> LOG.debug("[OpenCode] " + message));
-        private final OpenCodeTabLabelAligner labelAligner =
-                new OpenCodeTabLabelAligner(message -> LOG.debug("[OpenCode] " + message));
         private final Map<Container, ContainerListener> watchedContainers = new LinkedHashMap<>();
         private final Map<Component, HierarchyListener> watchedComponents = new LinkedHashMap<>();
         private volatile boolean disposed;
@@ -901,7 +849,6 @@ public final class KetraTermBridge {
                 List<JComponent> splitters = collectSplitters(project, groups);
                 engine.evaluate(groups, splitters);
                 updateTopologyWatchers(groups, splitters);
-                labelAligner.sync(collectOpenCodeFilesForProject(project), collectTabsComponents(groups));
             } catch (Throwable t) {
                 LOG.debug("[OpenCode] Could not evaluate editor chrome: " + t.getMessage());
             }
@@ -1012,11 +959,6 @@ public final class KetraTermBridge {
             }
             detachAllWatchers();
             try {
-                labelAligner.releaseAll();
-            } catch (Throwable t) {
-                LOG.debug("[OpenCode] Could not release tab label alignment: " + t.getMessage());
-            }
-            try {
                 engine.releaseAll(restore && !project.isDisposed());
             } catch (Throwable t) {
                 LOG.debug("[OpenCode] Could not release editor chrome ownership: " + t.getMessage());
@@ -1035,11 +977,6 @@ public final class KetraTermBridge {
                 disposed = true;
             }
             detachAllWatchers();
-            try {
-                labelAligner.releaseAll();
-            } catch (Throwable ignored) {
-                // Project components are disposing.
-            }
             try {
                 engine.releaseAll(false);
             } catch (Throwable ignored) {

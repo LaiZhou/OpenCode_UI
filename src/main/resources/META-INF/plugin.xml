@@ -154,10 +154,6 @@
   <extensions defaultExtensionNs="com.intellij">
     <!-- Application-level Services -->
     <applicationService serviceImplementation="ai.opencode.ide.jetbrains.util.CompletionSpeechService"/>
-    <applicationService serviceImplementation="ai.opencode.ide.jetbrains.ui.CompactEditorTabsService"/>
-
-    <!-- Application-wide compact editor tabs startup hook (idempotent; runs once per app) -->
-    <postStartupActivity implementation="ai.opencode.ide.jetbrains.ui.CompactEditorTabsStartupActivity"/>
 
     <!-- Project-level Services -->
     <projectService serviceImplementation="ai.opencode.ide.jetbrains.OpenCodeService"/>
