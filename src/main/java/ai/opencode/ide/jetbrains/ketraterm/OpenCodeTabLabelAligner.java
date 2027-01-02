@@ -16,6 +16,7 @@ import java.util.IdentityHashMap;
 import java.util.List;
 import java.util.Map;
 import java.util.function.Consumer;
+import javax.swing.Icon;
 import javax.swing.JComponent;
 import javax.swing.SwingUtilities;
 
@@ -43,6 +44,9 @@ import javax.swing.SwingUtilities;
  */
 final class OpenCodeTabLabelAligner {
     private static final int MAX_CORRECTIONS_PER_LABEL = 3;
+    private static final int MAX_ICON_CLEARS_PER_LABEL = 3;
+    private static final String EMPTY_ICON_CLASS = "com.intellij.util.ui.EmptyIcon";
+    private static final String LAYERED_ICON_CLASS = "com.intellij.ui.LayeredIcon";
 
     private static final class TargetKey {
         final Object file;
@@ -73,6 +77,8 @@ final class OpenCodeTabLabelAligner {
         JComponent currentLabel;
         JComponent disabledLabel;
         int corrections;
+        JComponent iconDisabledLabel;
+        int iconClears;
         boolean readFailureLogged;
         boolean writeFailureLogged;
 
@@ -349,7 +355,8 @@ final class OpenCodeTabLabelAligner {
                     || !containsIdentity(currentTabs, state.tabs)) {
                 continue;
             }
-            JComponent label = findLabel(state.tabs, state.file);
+            Object info = findInfo(state.tabs, state.file);
+            JComponent label = labelFromInfo(state.tabs, info);
             if (state.disabledLabel != null && label != state.disabledLabel) {
                 state.disabledLabel = null;
                 state.corrections = 0;
@@ -357,12 +364,19 @@ final class OpenCodeTabLabelAligner {
                 state.writeFailureLogged = false;
                 log("new OpenCode tab label resets alignment counters");
             }
+            if (state.iconDisabledLabel != null && label != state.iconDisabledLabel) {
+                state.iconDisabledLabel = null;
+                state.iconClears = 0;
+                log("new OpenCode tab label resets icon placeholder counters");
+            }
             if (label != state.currentLabel) {
                 detachLabel(state.currentLabel);
                 state.currentLabel = label;
                 state.corrections = 0;
                 state.readFailureLogged = false;
                 state.writeFailureLogged = false;
+                state.iconDisabledLabel = null;
+                state.iconClears = 0;
                 if (label != null && label != state.disabledLabel) {
                     attachLabel(label, state);
                 }
@@ -370,9 +384,155 @@ final class OpenCodeTabLabelAligner {
                 // Ensure a label that lost its listener (e.g. after reattach) is tracked again.
                 attachLabel(label, state);
             }
-            if (label == null || label == state.disabledLabel) continue;
+            if (label == null) continue;
+            tryClearEmptyIconPlaceholder(state, info, label);
+            if (label == state.disabledLabel) continue;
             enforceOnEdt(state, label);
         }
+    }
+
+    private void tryClearEmptyIconPlaceholder(TargetState state, Object info, JComponent label) {
+        if (label == null) return;
+        if (state.iconDisabledLabel != null && label != state.iconDisabledLabel) {
+            state.iconDisabledLabel = null;
+            state.iconClears = 0;
+        }
+        if (label == state.iconDisabledLabel) return;
+
+        Icon infoIcon = getInfoIcon(info);
+        Icon labelIcon = getLabelDisplayedIcon(label);
+        boolean infoPlaceholder = isEmptyPlaceholderIcon(infoIcon);
+        if (infoIcon != null && !infoPlaceholder) {
+            // Real icon or decoration: never clear anything.
+            return;
+        }
+        if (labelIcon != null && isEmptyPlaceholderIcon(labelIcon) == false) {
+            // The displayed label already carries a real icon or alert decoration; preserve it
+            // even if TabInfo still reports a stale empty placeholder.
+            return;
+        }
+        boolean labelPlaceholder = isEmptyPlaceholderIcon(labelIcon);
+        if (!infoPlaceholder && !labelPlaceholder) {
+            // null/null or already real/none: nothing to write.
+            return;
+        }
+
+        state.iconClears++;
+        if (state.iconClears > MAX_ICON_CLEARS_PER_LABEL) {
+            state.iconDisabledLabel = label;
+            log("OpenCode tab label empty icon placeholder was repeatedly restored; icon clearing disabled for this label");
+            return;
+        }
+
+        boolean changed = false;
+        if (infoPlaceholder) {
+            // Clear the OpenCode tab's own TabInfo icon first. Platform tabs property listener
+            // updates this TabLabel's icon synchronously; re-read before falling back below.
+            if (invokeSetterWithArg(info, "setIcon", null)) {
+                changed = true;
+                labelIcon = getLabelDisplayedIcon(label);
+            }
+        }
+        if (isEmptyPlaceholderIcon(labelIcon)) {
+            if (clearLabelIcon(label)) {
+                changed = true;
+            }
+        }
+        if (changed) {
+            log("cleared empty icon placeholder from OpenCode tab label");
+        }
+    }
+
+    private static boolean clearLabelIcon(JComponent label) {
+        if (label == null) return false;
+        if (invokeSetterWithArg(label, "setIcon", null)) return true;
+        Object labelComponent = invokeCompatible(label, "getLabelComponent");
+        if (labelComponent != null) {
+            return invokeSetterWithArg(labelComponent, "setIcon", null);
+        }
+        return false;
+    }
+
+    private static Icon getInfoIcon(Object info) {
+        if (info == null) return null;
+        Object icon = invokeCompatible(info, "getIcon");
+        return icon instanceof Icon ? (Icon) icon : null;
+    }
+
+    private static Icon getLabelDisplayedIcon(JComponent label) {
+        if (label == null) return null;
+        Object labelComponent = invokeCompatible(label, "getLabelComponent");
+        if (labelComponent == null) return null;
+        Object icon = invokeCompatible(labelComponent, "getIcon");
+        return icon instanceof Icon ? (Icon) icon : null;
+    }
+
+    /**
+     * TRUE only for an EmptyIcon (or subclass) or a LayeredIcon whose non-null layers are all
+     * EmptyIcons and which contains at least one EmptyIcon. Real icons and layered icons with
+     * any real layer are never classified as placeholders.
+     */
+    static boolean isEmptyPlaceholderIcon(Icon icon) {
+        return isEmptyPlaceholderIcon(icon, 0);
+    }
+
+    private static boolean isEmptyPlaceholderIcon(Icon icon, int depth) {
+        if (icon == null || depth > 3) return false;
+        if (isTypeInHierarchy(icon.getClass(), EMPTY_ICON_CLASS)) return true;
+        if (!isTypeInHierarchy(icon.getClass(), LAYERED_ICON_CLASS)) return false;
+        Icon[] layers = layeredIconLayers(icon);
+        if (layers == null) return false;
+        boolean sawEmpty = false;
+        for (Icon layer : layers) {
+            if (layer == null) continue;
+            if (isEmptyPlaceholderIcon(layer, depth + 1)) {
+                sawEmpty = true;
+                continue;
+            }
+            return false;
+        }
+        return sawEmpty;
+    }
+
+    private static Icon[] layeredIconLayers(Icon icon) {
+        Object allLayers = invokeCompatible(icon, "getAllLayers");
+        if (allLayers instanceof Icon[]) return (Icon[]) allLayers;
+        Object countObject = invokeCompatible(icon, "getIconCount");
+        if (!(countObject instanceof Integer)) return null;
+        int count = (Integer) countObject;
+        Icon[] layers = new Icon[count];
+        for (int i = 0; i < count; i++) {
+            Object layer = invokeCompatible(icon, "getIcon", Integer.valueOf(i));
+            if (!(layer instanceof Icon)) return null;
+            layers[i] = (Icon) layer;
+        }
+        return layers;
+    }
+
+    private static boolean isTypeInHierarchy(Class<?> type, String expectedName) {
+        for (Class<?> current = type; current != null; current = current.getSuperclass()) {
+            if (expectedName.equals(current.getName())) return true;
+        }
+        return false;
+    }
+
+    private static boolean invokeSetterWithArg(Object target, String namePrefix, Object argument) {
+        if (target == null) return false;
+        for (Method method : target.getClass().getMethods()) {
+            String name = method.getName();
+            if (!(name.equals(namePrefix) || name.startsWith(namePrefix + "$") || name.startsWith(namePrefix))) {
+                continue;
+            }
+            if (method.getParameterCount() != 1) continue;
+            try {
+                method.setAccessible(true);
+                method.invoke(target, new Object[]{argument});
+                return true;
+            } catch (Throwable ignored) {
+                // Try the next compatible candidate.
+            }
+        }
+        return false;
     }
 
     private void enforceOnEdt(TargetState state, JComponent label) {
@@ -420,10 +580,17 @@ final class OpenCodeTabLabelAligner {
         }
     }
 
-    static JComponent findLabel(JComponent tabs, Object file) {
+    static Object findInfo(JComponent tabs, Object file) {
         if (tabs == null || file == null) return null;
-        Object info = invokeCompatible(tabs, "findInfo", file);
-        if (info == null) return null;
+        return invokeCompatible(tabs, "findInfo", file);
+    }
+
+    static JComponent findLabel(JComponent tabs, Object file) {
+        return labelFromInfo(tabs, findInfo(tabs, file));
+    }
+
+    private static JComponent labelFromInfo(JComponent tabs, Object info) {
+        if (tabs == null || info == null) return null;
         Object label = invokeCompatible(tabs, "getTabLabel", info);
         if (label == null) label = invokeCompatible(info, "getTabLabel");
         return label instanceof JComponent ? (JComponent) label : null;

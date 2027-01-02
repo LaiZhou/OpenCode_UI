@@ -1,10 +1,15 @@
 package ai.opencode.ide.jetbrains.ketraterm;
 
 import org.junit.Test;
+import com.intellij.ui.LayeredIcon;
+import com.intellij.util.ui.EmptyIcon;
 
+import javax.swing.Icon;
 import javax.swing.JComponent;
 import javax.swing.JPanel;
 import javax.swing.SwingUtilities;
+import java.awt.Component;
+import java.awt.Graphics;
 import java.awt.event.ComponentAdapter;
 import java.awt.event.ComponentEvent;
 import java.awt.event.ComponentListener;
@@ -17,6 +22,7 @@ import java.util.Map;
 
 import static org.junit.Assert.assertEquals;
 import static org.junit.Assert.assertFalse;
+import static org.junit.Assert.assertNotNull;
 import static org.junit.Assert.assertNull;
 import static org.junit.Assert.assertSame;
 import static org.junit.Assert.assertTrue;
@@ -125,19 +131,84 @@ public class OpenCodeTabLabelAlignerTest {
         }
     }
 
+    static final class FakeTabInfo {
+        final Object file;
+        final JComponent label;
+        Icon icon;
+        final boolean propagateIconToLabel;
+        int setIconCalls;
+
+        FakeTabInfo(Object file, JComponent label, Icon icon, boolean propagateIconToLabel) {
+            this.file = file;
+            this.label = label;
+            this.icon = icon;
+            this.propagateIconToLabel = propagateIconToLabel;
+        }
+
+        public Icon getIcon() {
+            return icon;
+        }
+
+        public void setIcon(Icon icon) {
+            setIconCalls++;
+            if (this.icon == icon) return;
+            this.icon = icon;
+            if (propagateIconToLabel && label instanceof IconFakeTabLabel) {
+                ((IconFakeTabLabel) label).setIcon(icon);
+            }
+        }
+    }
+
+    static final class FakeColoredComponent extends JComponent {
+        private Icon icon;
+        int setIconCalls;
+
+        public Icon getIcon() {
+            return icon;
+        }
+
+        public void setIcon(Icon icon) {
+            setIconCalls++;
+            this.icon = icon;
+        }
+    }
+
+    static final class IconFakeTabLabel extends FakeTabLabel {
+        final FakeColoredComponent labelComponent = new FakeColoredComponent();
+        int tabLabelSetIconCalls;
+
+        IconFakeTabLabel(boolean centered, Icon displayedIcon) {
+            super(centered);
+            labelComponent.icon = displayedIcon;
+        }
+
+        public JComponent getLabelComponent() {
+            return labelComponent;
+        }
+
+        public void setIcon(Icon icon) {
+            tabLabelSetIconCalls++;
+            labelComponent.setIcon(icon);
+        }
+    }
+
     static final class FakeEditorTabs extends JPanel {
-        final Map<Object, JComponent> labels = new HashMap<>();
+        final Map<Object, FakeTabInfo> infos = new HashMap<>();
 
         void putLabel(Object file, JComponent label) {
-            labels.put(file, label);
+            infos.put(file, new FakeTabInfo(file, label, null, true));
+        }
+
+        void putLabelWithIcon(Object file, JComponent label, Icon icon, boolean propagate) {
+            infos.put(file, new FakeTabInfo(file, label, icon, propagate));
         }
 
         public Object findInfo(Object file) {
-            return labels.containsKey(file) ? file : null;
+            return infos.get(file);
         }
 
         public Object getTabLabel(Object info) {
-            return labels.get(info);
+            return info instanceof FakeTabInfo ? ((FakeTabInfo) info).label : null;
         }
 
         int componentListenerCount() {
@@ -460,6 +531,205 @@ public class OpenCodeTabLabelAlignerTest {
             assertEquals(0, aligner.labelListenerCount(ordinaryLabel));
             assertEquals(1, ordinaryLabel.componentListenerCount());
             assertSame(ordinaryUserListener, ordinaryLabel.getComponentListeners()[0]);
+        });
+    }
+
+    static final class RealIcon implements Icon {
+        private final int width;
+        private final int height;
+
+        RealIcon(int width, int height) {
+            this.width = width;
+            this.height = height;
+        }
+
+        @Override
+        public void paintIcon(Component c, Graphics g, int x, int y) {
+            // Test icon; never painted in headless tests.
+        }
+
+        @Override
+        public int getIconWidth() {
+            return width;
+        }
+
+        @Override
+        public int getIconHeight() {
+            return height;
+        }
+    }
+
+    @Test
+    public void emptyPlaceholderIconDetectionOnlyMatchesEmptyOrEmptyLayeredIcons() {
+        RealIcon real = new RealIcon(16, 16);
+        assertTrue(OpenCodeTabLabelAligner.isEmptyPlaceholderIcon(EmptyIcon.ICON_16));
+        assertTrue(OpenCodeTabLabelAligner.isEmptyPlaceholderIcon(new LayeredIcon(EmptyIcon.ICON_16)));
+        assertTrue(OpenCodeTabLabelAligner.isEmptyPlaceholderIcon(
+                new LayeredIcon(new Icon[]{EmptyIcon.ICON_16, null})));
+        assertTrue(OpenCodeTabLabelAligner.isEmptyPlaceholderIcon(
+                new LayeredIcon(new Icon[]{EmptyIcon.ICON_16, EmptyIcon.ICON_16})));
+
+        assertFalse(OpenCodeTabLabelAligner.isEmptyPlaceholderIcon(
+                new LayeredIcon(EmptyIcon.ICON_16, real)));
+        assertFalse(OpenCodeTabLabelAligner.isEmptyPlaceholderIcon(real));
+        assertFalse(OpenCodeTabLabelAligner.isEmptyPlaceholderIcon(null));
+    }
+
+    @Test
+    public void clearsEmptyTabInfoAndLabelIconOnceAndIsIdempotentWhenNull() throws Exception {
+        final Object file = "OpenCode(4097)";
+        final FakeEditorTabs tabs = new FakeEditorTabs();
+        final IconFakeTabLabel label =
+                new IconFakeTabLabel(true, new LayeredIcon(EmptyIcon.ICON_16));
+        tabs.putLabelWithIcon(file, label, EmptyIcon.ICON_16, true);
+        final FakeTabInfo info = tabs.infos.get(file);
+        final List<String> logs = new ArrayList<>();
+        final OpenCodeTabLabelAligner aligner = new OpenCodeTabLabelAligner(logs::add);
+
+        onEdt(() -> aligner.sync(Collections.singletonList(file), Collections.singletonList(tabs)));
+        flushEdt();
+
+        onEdt(() -> {
+            // TabInfo.setIcon(null) drives the platform property update which clears the label.
+            assertNull(info.getIcon());
+            assertEquals(1, info.setIconCalls);
+            assertNull(label.labelComponent.getIcon());
+            assertEquals(1, label.tabLabelSetIconCalls);
+            assertEquals("fallback direct label clear must not run when platform already updated",
+                    1, label.tabLabelSetIconCalls);
+            assertTrue(label.leftAligned);
+            assertEquals(1, label.setAlignmentCalls);
+            assertTrue(logs.stream().anyMatch(s -> s.contains("cleared empty icon placeholder")));
+
+            // Icon already null: further verifications must not write the icon again.
+            fireComponent(tabs, ComponentEvent.COMPONENT_RESIZED);
+        });
+        flushEdt();
+
+        onEdt(() -> {
+            assertNull(info.getIcon());
+            assertEquals(1, info.setIconCalls);
+            assertNull(label.labelComponent.getIcon());
+            assertEquals(1, label.tabLabelSetIconCalls);
+            assertEquals(1, label.setAlignmentCalls);
+        });
+    }
+
+    @Test
+    public void fallsBackToLabelSetIconWhenTabInfoDoesNotPropagate() throws Exception {
+        final Object file = "OpenCode(4097)";
+        final FakeEditorTabs tabs = new FakeEditorTabs();
+        final IconFakeTabLabel label =
+                new IconFakeTabLabel(true, new LayeredIcon(EmptyIcon.ICON_16));
+        tabs.putLabelWithIcon(file, label, EmptyIcon.ICON_16, false);
+        final FakeTabInfo info = tabs.infos.get(file);
+        final OpenCodeTabLabelAligner aligner = new OpenCodeTabLabelAligner();
+
+        onEdt(() -> aligner.sync(Collections.singletonList(file), Collections.singletonList(tabs)));
+        flushEdt();
+
+        onEdt(() -> {
+            assertNull(info.getIcon());
+            assertEquals(1, info.setIconCalls);
+            assertNull(label.labelComponent.getIcon());
+            assertEquals(1, label.tabLabelSetIconCalls);
+            assertTrue(label.leftAligned);
+        });
+    }
+
+    @Test
+    public void realIconOrLayeredRealIconIsNeverCleared() throws Exception {
+        final Object file = "OpenCode(4097)";
+        final FakeEditorTabs tabs = new FakeEditorTabs();
+        final RealIcon real = new RealIcon(16, 16);
+        final Icon realLayered = new LayeredIcon(EmptyIcon.ICON_16, real);
+        final IconFakeTabLabel label = new IconFakeTabLabel(true, realLayered);
+        tabs.putLabelWithIcon(file, label, realLayered, true);
+        final FakeTabInfo info = tabs.infos.get(file);
+        final OpenCodeTabLabelAligner aligner = new OpenCodeTabLabelAligner();
+
+        onEdt(() -> aligner.sync(Collections.singletonList(file), Collections.singletonList(tabs)));
+        flushEdt();
+
+        onEdt(() -> {
+            assertSame(realLayered, info.getIcon());
+            assertEquals(0, info.setIconCalls);
+            assertSame(realLayered, label.labelComponent.getIcon());
+            assertEquals(0, label.tabLabelSetIconCalls);
+            // Alignment still applies independently.
+            assertTrue(label.leftAligned);
+        });
+
+        // Stale EmptyIcon in TabInfo must not clear a label that already displays a real icon.
+        final Object file2 = "OpenCode(4098)";
+        final IconFakeTabLabel label2 = new IconFakeTabLabel(true, realLayered);
+        tabs.putLabelWithIcon(file2, label2, EmptyIcon.ICON_16, true);
+        final FakeTabInfo info2 = tabs.infos.get(file2);
+        onEdt(() -> aligner.sync(Arrays.asList(file, file2), Collections.singletonList(tabs)));
+        flushEdt();
+        onEdt(() -> {
+            assertSame(EmptyIcon.ICON_16, info2.getIcon());
+            assertEquals(0, info2.setIconCalls);
+            assertSame(realLayered, label2.labelComponent.getIcon());
+            assertEquals(0, label2.tabLabelSetIconCalls);
+        });
+    }
+
+    @Test
+    public void repeatedEmptyIconRestorationDisablesIconClearingAndNewLabelResets()
+            throws Exception {
+        final Object file = "OpenCode(4097)";
+        final FakeEditorTabs tabs = new FakeEditorTabs();
+        final IconFakeTabLabel oldLabel =
+                new IconFakeTabLabel(true, new LayeredIcon(EmptyIcon.ICON_16));
+        tabs.putLabelWithIcon(file, oldLabel, EmptyIcon.ICON_16, true);
+        final FakeTabInfo oldInfo = tabs.infos.get(file);
+        final List<String> logs = new ArrayList<>();
+        final OpenCodeTabLabelAligner aligner = new OpenCodeTabLabelAligner(logs::add);
+
+        onEdt(() -> aligner.sync(Collections.singletonList(file), Collections.singletonList(tabs)));
+        flushEdt();
+        onEdt(() -> {
+            assertNull(oldInfo.getIcon());
+            assertNull(oldLabel.labelComponent.getIcon());
+            assertEquals(1, oldInfo.setIconCalls);
+        });
+
+        // Platform restores EmptyIcon repeatedly: initial clear + two more clears, then cap.
+        for (int i = 0; i < 3; i++) {
+            final int expectedInfoSetsBefore = oldInfo.setIconCalls;
+            onEdt(() -> {
+                oldInfo.setIcon(EmptyIcon.ICON_16);
+                assertEquals(expectedInfoSetsBefore + 1, oldInfo.setIconCalls);
+                fireComponent(tabs, ComponentEvent.COMPONENT_RESIZED);
+            });
+            flushEdt();
+        }
+        onEdt(() -> {
+            assertTrue(logs.stream().anyMatch(s -> s.contains("icon clearing disabled for this label")));
+            // The third reset hits the cap: old icon remains, but no further writes are attempted.
+            assertSame(EmptyIcon.ICON_16, oldInfo.getIcon());
+            assertNotNull(oldLabel.labelComponent.getIcon());
+            assertEquals(6, oldInfo.setIconCalls);
+            fireComponent(tabs, ComponentEvent.COMPONENT_SHOWN);
+        });
+        flushEdt();
+        onEdt(() -> assertEquals(6, oldInfo.setIconCalls));
+
+        // Label rebuild resets the icon counter and clears the new label normally.
+        final IconFakeTabLabel newLabel =
+                new IconFakeTabLabel(true, new LayeredIcon(EmptyIcon.ICON_16));
+        onEdt(() -> {
+            tabs.putLabelWithIcon(file, newLabel, EmptyIcon.ICON_16, true);
+            fireComponent(tabs, ComponentEvent.COMPONENT_RESIZED);
+        });
+        flushEdt();
+        onEdt(() -> {
+            FakeTabInfo newInfo = tabs.infos.get(file);
+            assertNull(newInfo.getIcon());
+            assertNull(newLabel.labelComponent.getIcon());
+            assertEquals(1, newInfo.setIconCalls);
+            assertTrue(newLabel.leftAligned);
         });
     }
 }
